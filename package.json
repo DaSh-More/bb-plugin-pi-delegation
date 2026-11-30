@@ -1,0 +1,32 @@
+{
+  "name": "bb-plugin-pi-delegation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Fork of the built-in Pi provider that surfaces pi-subagents delegations in bb threads.",
+  "keywords": [
+    "bb-plugin"
+  ],
+  "engines": {
+    "bb": ">=0.47",
+    "bbPluginSdk": ">=0.6.86"
+  },
+  "bb": {
+    "name": "Pi Delegation [Experimental]",
+    "description": "Run bb threads with Pi and see pi-subagents delegations live (experimental fork).",
+    "branding": {
+      "icon": "./icons/pi.svg"
+    },
+    "experimental_providers": [
+      {
+        "kind": "agent",
+        "id": "pi-graph",
+        "displayName": "Pi (delegation)"
+      }
+    ],
+    "server": "./dist/server.js",
+    "app": "./dist/app.js",
+    "host": "./dist/host.js"
+  },
+  "dependencies": {}
+}
