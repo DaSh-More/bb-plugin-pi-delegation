@@ -1,19 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { patchHost, ANCHORS, PATCH_MARKER } from "../scripts/patch-host.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const realHost = readFileSync(join(repoRoot, "dist/host.js"), "utf8");
-// pristine pre-patch source (dist/host.js on disk may already carry the patch)
-const baseHost = execFileSync("git", ["show", "HEAD:dist/host.js"], {
-  cwd: repoRoot,
-  encoding: "utf8",
-  maxBuffer: 32 * 1024 * 1024,
-});
+// Synthetic pristine base: dist/host.js in the worktree may already carry the
+// patch (then patchHost is idempotent and won't inline the watcher stub).
+// Strip both forms: our appended block and the re-bundled globalThis assignment.
+const baseHost = realHost
+  .includes(PATCH_MARKER)
+  ? realHost
+      .split(`/* ${PATCH_MARKER} */`)[0]
+      .replace(`globalThis.__piDelegationPatch="${PATCH_MARKER}";`, "")
+  : realHost;
 const watcherStub = "function createDelegationWatcher() { return null; }\n";
 
 test("anchors are unique in the real dist/host.js (patched or pristine)", () => {
