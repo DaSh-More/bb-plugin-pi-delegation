@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { patchHost, ANCHORS, PATCH_MARKER, DEFS_MARKER } from "../scripts/patch-host.mjs";
+import * as patcher from "../scripts/patch-host.mjs";
+import { runBindingFromResult, summaryFromResult } from "../src/delegation-shapes.mjs";
+
+const { patchHost, ANCHORS, PATCH_MARKER, DEFS_MARKER } = patcher;
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const realHost = readFileSync(join(repoRoot, "dist/host.js"), "utf8");
@@ -141,4 +144,155 @@ test("CLI --check exits 0 on the patched real host", async () => {
     encoding: "utf8",
   });
   assert.equal(res.status, 0, res.stderr || res.stdout);
+});
+
+// --- Task 3 behavior: eval the injected end-block code on real payloads -----
+// Realistic payloads captured from a live pi-subagents 0.90 session:
+// foreground receipts carry details WITHOUT asyncDir (only async launches
+// have one), launch errors carry isError + empty details.
+const FG_RECEIPT = "Run fan-out: 1/64 used, 63 remaining\n42\nMission: m1 (completed)";
+const fgSuccessEvent = {
+  data: {
+    toolName: "subagent",
+    toolCallId: "call-fg",
+    isError: false,
+    result: {
+      content: [{ type: "text", text: FG_RECEIPT }],
+      details: {
+        mode: "single",
+        runId: "run-fg",
+        timeoutMs: 1800000,
+        results: [{ index: 0, agent: "worker", finalOutput: "42" }],
+      },
+    },
+  },
+};
+const asyncReceiptEvent = {
+  data: {
+    toolName: "subagent",
+    toolCallId: "call-bg",
+    isError: false,
+    result: {
+      content: [{ type: "text", text: "Async: worker [run-bg]" }],
+      details: {
+        mode: "single",
+        runId: "run-bg",
+        asyncId: "run-bg",
+        asyncDir: "/tmp/pi-subagents-uid-1000/async-subagent-runs/run-bg",
+        results: [],
+      },
+    },
+  },
+};
+const launchErrorEvent = {
+  data: {
+    toolName: "subagent",
+    toolCallId: "call-err",
+    isError: true,
+    result: {
+      content: [{ type: "text", text: "Unknown subagent model 'x'" }],
+      isError: true,
+      details: {},
+    },
+  },
+};
+const delegationShape = (background) => ({
+  type: "delegation",
+  childRef: "call-x",
+  label: "\u0412\u0435\u0440\u043d\u0438 \u0447\u0438\u0441\u043b\u043e 42",
+  background,
+});
+
+function endInjectionOf(patched) {
+  const endBlock = blockBetween(patched, ANCHORS.end, 'case"tool_execution_update"');
+  const m = endBlock.match(/if\(\w+\.data\.toolName==="subagent"&&/);
+  assert.ok(m, "subagent injection not found in end block");
+  let depth = 0;
+  let i = endBlock.indexOf("{", m.index);
+  for (; i < endBlock.length; i++) {
+    if (endBlock[i] === "{") depth++;
+    else if (endBlock[i] === "}" && --depth === 0) break;
+  }
+  assert.ok(depth === 0, "injection braces did not balance");
+  return endBlock.slice(m.index, i + 1);
+}
+
+function runEndInjection(injection, event, shape) {
+  const registered = [];
+  const fn = new Function(
+    "A",
+    "xe",
+    "runBindingFromResult",
+    "summaryFromResult",
+    "__piDelegationRegister",
+    `${injection}\nreturn { fallThrough: true, xe };`,
+  );
+  const out = fn(event, shape, runBindingFromResult, summaryFromResult, (b, id, ver) => {
+    registered.push({ binding: b, toolCallId: id, version: ver });
+  });
+  return out instanceof Array ? { returned: out, registered } : { ...out, registered };
+}
+
+const fixtureInjection = () => endInjectionOf(patchHost(baseHost, watcherStub, realShapes));
+
+test("end injection: foreground success closes with summary (no binding required)", () => {
+  const r = runEndInjection(fixtureInjection(), fgSuccessEvent, delegationShape(false));
+  assert.equal(r.fallThrough, true, "foreground must fall through to the normal close");
+  assert.equal(r.registered.length, 0, "foreground must not register a watcher");
+  assert.ok(
+    typeof r.xe.summary === "string" && r.xe.summary.includes("42"),
+    `foreground summary must carry the child result, got: ${JSON.stringify(r.xe.summary)}`,
+  );
+});
+
+test("end injection: background success registers the watcher and stays open", () => {
+  const r = runEndInjection(fixtureInjection(), asyncReceiptEvent, delegationShape(true));
+  assert.deepEqual(r.returned, [], "background must emit no close delta (delegation stays open)");
+  assert.equal(r.registered.length, 1);
+  assert.deepEqual(
+    r.registered[0].binding,
+    runBindingFromResult(asyncReceiptEvent.data.result),
+    "register must receive the run binding",
+  );
+  assert.equal(r.registered[0].toolCallId, "call-bg");
+  assert.equal(
+    typeof r.registered[0].version,
+    "string",
+    "register call must carry the case-edits version string literal",
+  );
+  assert.equal(r.registered[0].version, patcher.CASE_EDITS_VERSION);
+});
+
+test("end injection: launch error (binding null) closes plainly, no register, no summary", () => {
+  const fg = runEndInjection(fixtureInjection(), launchErrorEvent, delegationShape(false));
+  assert.equal(fg.fallThrough, true);
+  assert.equal(fg.registered.length, 0);
+  assert.equal(fg.xe.summary, undefined, "failed foreground must not fake a summary");
+  const bg = runEndInjection(fixtureInjection(), launchErrorEvent, delegationShape(true));
+  assert.equal(bg.fallThrough, true, "failed background must fall through to the plain close");
+  assert.equal(bg.registered.length, 0, "failed background must not register a watcher");
+});
+
+test("end injection: non-subagent tools are untouched", () => {
+  const bashEvent = {
+    data: {
+      toolName: "bash",
+      toolCallId: "call-b",
+      isError: false,
+      result: { content: [{ type: "text", text: "ok" }] },
+    },
+  };
+  const toolShape = { type: "tool", tool: "bash" };
+  const r = runEndInjection(fixtureInjection(), bashEvent, toolShape);
+  assert.equal(r.fallThrough, true);
+  assert.equal(r.registered.length, 0);
+  assert.equal(r.xe, toolShape);
+});
+
+test("case edits of an older version throw /anchor drift/ instead of silently staying", () => {
+  const patched = patchHost(baseHost, watcherStub, realShapes);
+  // simulate a host carrying older case edits: sentinel present, version arg gone
+  const stale = patched.split(`,"${patcher.CASE_EDITS_VERSION}"`).join("");
+  assert.notEqual(stale, patched, "version literal must be present in fresh case edits");
+  assert.throws(() => patchHost(stale, watcherStub, realShapes), /anchor drift/);
 });
