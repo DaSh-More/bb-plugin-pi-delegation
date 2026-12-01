@@ -5,6 +5,10 @@
 // import allowed here is the shapes module. Node builtins are resolved through
 // process.getBuiltinModule to stay import-free on the bundle side.
 //
+// register(binding, callId): binding = {runId, asyncDir, mode?, shape?,
+// caseVersion?} — the patch passes the run binding from the async receipt plus
+// the open delegation shape (label/background for progress and close deltas).
+//
 // It consumes the run dir that pi-subagents writes for a background run
 // (`docs/observability.md`): events.jsonl is the child's own pi event stream,
 // status.json/process-terminal.json the lifecycle artifacts, output-0.log the
