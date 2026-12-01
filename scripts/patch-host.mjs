@@ -4,6 +4,9 @@
 // Task 3: delegation case-block edits (subagent → delegation open on start;
 // run binding on end → foreground summary close / background watcher
 // registration) + top-level inlining of the shapes and watcher modules.
+// Task 4: real watcher wiring — the delta transport (sendThreadDeltas) is
+// tapped so the watcher sees host turn boundaries, and the bundle's own tool
+// classifier + delta sender are handed to the inlined watcher module.
 import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -22,17 +25,29 @@ export const ANCHORS = {
 const NEXT_CASE = { start: ANCHORS.end, end: 'case"tool_execution_update"' };
 
 export const PATCH_MARKER = "pi-delegation-patch v1";
-export const DEFS_MARKER = "pi-delegation-defs v1";
+export const DEFS_MARKER = "pi-delegation-defs v2";
 // Bumped whenever the injected case-block code changes shape. Rides into the
 // bundle as a string-literal argument (literals survive esbuild minification),
 // so a host carrying older edits is detected loudly instead of silently
 // keeping stale behavior; resync = restore pristine dist/host.js + re-patch.
-export const CASE_EDITS_VERSION = "pi-delegation-case-v2";
+// v3: subagent management actions (args.action) stay a generic tool row and
+// the watcher registration carries the thread id + delegation shape.
+export const CASE_EDITS_VERSION = "pi-delegation-case-v3";
+// Sentinel for the delta-transport tap (see tapSendThreadDeltas). A string
+// literal, so a re-bundled host keeps it and cannot be tapped twice.
+export const OBSERVE_MARKER = "pi-delegation-observe-v1";
 
 // Idempotency sentinel for the case edits: the pristine translator never
 // mentions "subagent", and string literals survive esbuild minification
 // (bb's re-bundle renames identifiers), unlike function names.
 const SENTINEL = '"subagent"';
+
+// The bridge's delta transport: sendThreadDeltas(threadId, deltas) →
+// {jsonrpc:"2.0",method:"thread/delta",params:{threadId,deltas}}. Every delta
+// the host emits for a thread passes through it, which makes it the one place
+// the watcher can observe host turn boundaries.
+const SEND_DELTAS_CAPTURE =
+  /function (\w+)\((\w+),(\w+)\)\{\3\.length!==0&&\w+\(\{jsonrpc:"2\.0",method:\w+,params:\{threadId:\2,deltas:\[\.\.\.\3\]\}\}\)/;
 
 const DRIFT =
   "anchor drift: translator block structure changed — resync scripts/patch-host.mjs with the current bundle";
@@ -60,22 +75,29 @@ function blockAt(source, which) {
 // them structurally on every run and fail loudly when the shape of the block
 // no longer matches (drift), instead of hardcoding A/z/xe.
 const START_CAPTURE =
-  /^case"tool_execution_start":\{let (\w+)=\w+\.safeParse\(k\);if\(!\1\.success\)return \w+\(k,\$\);let (\w+)=\w+\(\1\.data\.toolName,\1\.data\.args,\$\?\.cwd\),\w+=\w+\(\1\.data\.toolName,\1\.data\.args,\$\?\.cwd\);return /;
+  /^case"tool_execution_start":\{let (?<ev>[\w$]+)=[\w$]+\.safeParse\(k\);if\(!\k<ev>\.success\)return [\w$]+\(k,[\w$]+\);let (?<shape>[\w$]+)=(?<classify>[\w$]+)\(\k<ev>\.data\.toolName,\k<ev>\.data\.args,[\w$]+\?\.cwd\),[\w$]+=[\w$]+\(\k<ev>\.data\.toolName,\k<ev>\.data\.args,[\w$]+\?\.cwd\);return /;
+// `let shape = classify(ev.data.toolName, …)` — the bundle's own tool classifier
+const CLASSIFY_CALL = /let [\w$]+=([\w$]+)\([\w$]+\.data\.toolName,/;
 const END_CAPTURE_EVENT =
-  /^case"tool_execution_end":\{let (\w+)=\w+\.safeParse\(k\);if\(!\1\.success\)/;
-const END_CAPTURE_SHAPE = /item:(\w+),noTurnFallback:/;
+  /^case"tool_execution_end":\{let ([\w$]+)=[\w$]+\.safeParse\(k\);if\(!\1\.success\)/;
+const END_CAPTURE_SHAPE = /item:([\w$]+),noTurnFallback:/;
+// translator context ({threadId, cwd}) threaded through the end block: the
+// context argument of the started-tool-shape registry lookup
+const END_CAPTURE_CONTEXT = /,[\w$]+=[\w$]+\((?<ctx>[\w$]+),([\w$]+)\.data\.toolCallId\)/;
 
 function editStartBlock(source) {
   const { start, text } = blockAt(source, "start");
   if (text.includes(SENTINEL)) return source; // already edited
   const m = text.match(START_CAPTURE);
   if (!m) throw new Error(DRIFT);
-  const ev = m[1]; // parsed-event var (ev.data.toolName/toolCallId/args)
-  const shape = m[2]; // classified shape var → registry store + item.open
+  const ev = m.groups.ev; // parsed-event var (ev.data.toolName/toolCallId/args)
+  const shape = m.groups.shape; // classified shape var → registry store + item.open
   // subagent → delegation shape before the registry store, so the open shape
-  // (with its background flag) is what the end block reads back.
+  // (with its background flag) is what the end block reads back. Management
+  // calls (guide/list/status/models…) share the tool name but spawn nothing:
+  // they keep the generic tool row.
   const inject =
-    `if(${ev}.data.toolName===${SENTINEL})` +
+    `if(${ev}.data.toolName===${SENTINEL}&&!delegationIsManagementCall(${ev}.data.args))` +
     `${shape}=delegationShapeFromArgs(${ev}.data.toolCallId,${ev}.data.args);`;
   const head = m[0].slice(0, -"return ".length); // through the ";" before return
   const edited = head + inject + "return " + text.slice(m[0].length);
@@ -94,10 +116,12 @@ function editEndBlock(source) {
   }
   const ev = text.match(END_CAPTURE_EVENT);
   const shape = text.match(END_CAPTURE_SHAPE);
+  const ctx = text.match(END_CAPTURE_CONTEXT);
   const ret = text.indexOf(";return["); // close-delta return of the block
-  if (!ev || !shape || ret < 0) throw new Error(DRIFT);
+  if (!ev || !shape || !ctx || ret < 0) throw new Error(DRIFT);
   const e = ev[1];
   const item = shape[1]; // final item shape carried by the close delta
+  const context = ctx.groups.ctx; // translator context → threadId for the watcher
   // Mode comes from the OPEN shape's background flag (translator registry),
   // not from receipt text. Background: runBindingFromResult (needs runId +
   // asyncDir — only async launch receipts carry those) gates the watcher
@@ -111,20 +135,53 @@ function editEndBlock(source) {
     `if(${e}.data.toolName===${SENTINEL}&&${item}&&${item}.type==="delegation"){` +
     `if(${item}.background){` +
     `let __piBinding=runBindingFromResult(${e}.data.result);` +
-    `if(__piBinding){__piDelegationRegister(__piBinding,${e}.data.toolCallId,"${CASE_EDITS_VERSION}");return[]}}` +
+    `if(__piBinding){__piDelegationRegister({...__piBinding,shape:${item}},${e}.data.toolCallId,${context}.threadId,"${CASE_EDITS_VERSION}");return[]}}` +
     `else if(!${e}.data.isError){${item}={...${item},summary:summaryFromResult(${e}.data.result)}}}`;
   const cut = ret + 1; // after the ";", before "return["
   const edited = text.slice(0, cut) + inject + text.slice(cut);
   return source.slice(0, start) + edited + source.slice(start + text.length);
 }
 
-function inlineModule(src) {
-  // The src modules are standalone ESM (unit tests import them); in the
-  // bundle their exports become plain top-level declarations.
-  return src.replace(/^export /gm, "").replace(/\s*$/, "\n");
+function tapSendThreadDeltas(source) {
+  const matches = [...source.matchAll(new RegExp(SEND_DELTAS_CAPTURE.source, "g"))];
+  if (matches.length === 0) return source; // synthetic fixtures without the transport
+  if (matches.length > 1) {
+    throw new Error(
+      `anchor drift: delta transport (sendThreadDeltas) matched ${matches.length} times (expected 1) — resync scripts/patch-host.mjs`,
+    );
+  }
+  const [whole, , threadId, deltas] = matches[0];
+  if (whole.includes(OBSERVE_MARKER)) return source; // already tapped
+  const tapped = whole.replace(
+    "{",
+    `{__piDelegationObserveDeltas(${threadId},${deltas},"${OBSERVE_MARKER}");`,
+  );
+  const index = matches[0].index;
+  return source.slice(0, index) + tapped + source.slice(index + whole.length);
 }
 
-function appendDefinitions(source, watcherSource, shapesSource) {
+// Minified names the inlined modules must reuse instead of duplicating the
+// host's translation vocabulary. Null when the seamed code is absent (unit
+// fixtures) or the blocks already carry the current edits.
+function captureSeams(source) {
+  const classify = blockAt(source, "start").text.match(CLASSIFY_CALL)?.[1];
+  const sendDeltas = source.match(SEND_DELTAS_CAPTURE)?.[1];
+  if (!classify || !sendDeltas) return null;
+  return { classify, sendDeltas };
+}
+
+function inlineModule(src) {
+  // The src modules are standalone ESM (unit tests import them); in the
+  // bundle their exports become plain top-level declarations. Relative imports
+  // are dropped for the same reason: the defs share one bundle scope and the
+  // shapes module is inlined before the watcher.
+  return src
+    .replace(/^import .*$/gm, "")
+    .replace(/^export /gm, "")
+    .replace(/\s*$/, "\n");
+}
+
+function appendDefinitions(source, watcherSource, shapesSource, seams) {
   // Top-level declarations, NOT an IIFE: the translator case blocks call
   // these functions, so they are referenced and survive esbuild tree-shaking
   // on re-bundle (bb builds host with minify:true, keepNames:true — string
@@ -133,6 +190,15 @@ function appendDefinitions(source, watcherSource, shapesSource) {
   if (shapesSource) parts.push("/* pi-delegation shapes (inlined) */", inlineModule(shapesSource));
   if (watcherSource) {
     parts.push("/* pi-delegation watcher (inlined) */", inlineModule(watcherSource));
+  }
+  if (seams) {
+    // Hand the host's own delta sender and tool classifier to the watcher:
+    // both identifiers are minified on re-bundle, but consistently with this
+    // reference, so the wiring keeps resolving.
+    parts.push(
+      `/* pi-delegation host wiring */`,
+      `__piDelegationSetHost({sendThreadDeltas:${seams.sendDeltas},classify:${seams.classify}});`,
+    );
   }
   // Side-effectful assignments double as re-bundle-proof sentinels. The v1
   // marker may already be baked into a re-bundled host — don't duplicate it.
@@ -145,9 +211,10 @@ function appendDefinitions(source, watcherSource, shapesSource) {
 
 export function patchHost(source, watcherSource, shapesSource = "") {
   assertAnchors(source);
-  let out = editEndBlock(editStartBlock(source));
+  const seams = captureSeams(source);
+  let out = tapSendThreadDeltas(editEndBlock(editStartBlock(source)));
   if (!out.includes(DEFS_MARKER)) {
-    out = appendDefinitions(out, watcherSource, shapesSource);
+    out = appendDefinitions(out, watcherSource, shapesSource, seams);
   }
   return out;
 }
@@ -160,9 +227,18 @@ function main(argv) {
 
   if (argv.includes("--check")) {
     assertAnchors(source); // throws → non-zero exit on drift
-    const has = (needle) => (source.includes(needle) ? "present" : "absent");
+    const missing = [];
+    if (!source.includes(PATCH_MARKER)) missing.push(PATCH_MARKER);
+    if (!source.includes(DEFS_MARKER)) missing.push(DEFS_MARKER);
+    if (!source.includes(SENTINEL)) missing.push("delegation case edits");
+    if (!source.includes(CASE_EDITS_VERSION)) missing.push(CASE_EDITS_VERSION);
+    if (!source.includes(OBSERVE_MARKER)) missing.push("delta transport tap");
+    if (!source.includes("__piDelegationSetHost")) missing.push("host wiring");
+    if (missing.length > 0) {
+      throw new Error(`patch check failed: missing ${missing.join(", ")} — restore pristine dist/host.js and re-run the patch`);
+    }
     console.log(
-      `ok: anchors unique, marker ${has(PATCH_MARKER)}, defs ${has(DEFS_MARKER)}, case edits ${has(SENTINEL)}`,
+      `ok: anchors unique, ${PATCH_MARKER}, ${DEFS_MARKER}, case edits ${CASE_EDITS_VERSION}, transport tap, host wiring present`,
     );
     return;
   }
