@@ -1,14 +1,16 @@
 # bb-plugin-pi-delegation
 
 Экспериментальный форк встроенного провайдера Pi (`provider-pi`) для bb.
-Плагин: `pi-delegation`, провайдер: `pi-graph` («Pi (delegation)»).
+Плагин: `pi-delegation`, провайдер: **`pi`** (тот же id, что у builtin, —
+форк *перехватывает* id, поэтому все pi-треды владельца идут через него).
 Цель проекта — показывать делегации pi-subagents в тредах bb (см.
 `docs/superpowers/specs/2026-11-27-pi-delegation-bridge-design.md`).
 
-## Статус (этап 0 — gate)
+## Статус (этап 2 — takeover)
 
-ПРОЙДЕН: пакет собран, плагин установлен и running, тред на `pi-graph`
-выполняет ход через Magpie-гейтвей так же, как builtin `pi`.
+ПРОЙДЕН: `provider-pi` отключён, `pi-delegation` владеет id `pi`; провайдер
+«Pi» в пикере отдаёт форк, pi-треды выполняют ход через Magpie-гейтвей, а
+async-делегации видны в треде живыми шагами.
 
 ## Сработавший путь упаковки
 
@@ -21,39 +23,61 @@ bb plugin install /home/danila/projects/bb-plugin-pi-delegation
 bb plugin list   # pi-delegation@0.1.0 running, source: path:...
 ```
 
-Fallback'и (git-установка, TS-обёртки, sudo) НЕ понадобились. При path-установке
-bb ребандлит dist и пишет пересобранные артефакты и `*.meta.json` обратно в
-`dist/` — это нормально, коммитим их. `dist/host.meta.json` после сборки
-содержит `pluginId: "pi-delegation"`.
+При path-установке bb ребандлит dist и пишет пересобранные артефакты и
+`*.meta.json` обратно в `dist/` — это нормально, коммитим их. Правки с
+**строковыми литералами** (`id:"pi"`, `displayName:"Pi"`) переживают бандл;
+minified-имена — нет.
 
-## Решение env-проблемы («Connection error.: bad port»)
+## Env: почему форк больше ничего не контрибьютит
 
-Корень: плагин magpie регистрирует `bb.providers.experimental_contributeEnv`
-только для provider id `"pi"`. Форк с id `pi-graph` не получал
-`BB_MAGPIE_BASE_URL` / `BB_MAGPIE_TOKEN`, и magpie-расширение внутри
-pi-процесса откатывалось на placeholder `http://127.0.0.1:1` → «bad port».
+Плагин `magpie` регистрирует `bb.providers.experimental_contributeEnv("pi", …)`
+по id провайдера. Пока форк жил под id `pi-graph`, env
+(`BB_MAGPIE_BASE_URL` / `BB_MAGPIE_TOKEN`) до него не доходил, и magpie-расширение
+внутри pi-процесса падало на «Connection error.: bad port» — форк тогда
+контрибьютил env сам (чтение `plugins/magpie/secrets/proxySecret`).
 
-Фикс: в `dist/server.js` (функция-вход плагина) форк сам регистрирует
-`experimental_contributeEnv("pi-graph", ...)`, повторяя резолвер magpie:
-`BB_MAGPIE_BASE_URL = { serverPath: "/api/v1/plugins/magpie/http" }`,
-`BB_MAGPIE_TOKEN = hostId.HMAC-SHA256(proxySecret, hostId)`, где proxySecret
-читается из `~/.bb/plugins/magpie/secrets/proxySecret` (тот же пользователь,
-sudo не нужен). API документирован: «A plugin can contribute environment
-variables to any provider, including one registered by another plugin»
-(bb-plugin-authoring, references/providers.md).
+С этапа 2 форк объявлен как `pi`, поэтому env приходит от magpie штатно;
+собственная `experimental_contributeEnv` из `dist/server.js` удалена как мёртвая.
+Обязательная проверка после установки — env реально в дочернем процессе:
 
-Ограничение (ponytail): прямое чтение секрет-файла magpie и знание схемы
-токена — coupling на magpie 0.2.x. Если magpie сменит схему/расположение,
-фикс ломается молча (резолвер бросает → тред снова падает на «bad port»);
-тогда переносить контрибуцию в сам magpie.
+```bash
+ps -eo pid,args | grep -i 'pi.*bridge'      # найти pi-процесс форка
+tr '\0' '\n' < /proc/<pid>/environ | grep MAGPIE
+```
+
+Пусто → magpie не загружен/не зарегистрировал контрибуцию; тогда вернуть свою
+контрибуцию в `dist/server.js` с target `"pi"` (magpie свою при этом тоже
+отдаёт — один и тот же env, дубль безвреден, но следи за порядком).
+
+## Окно переключения (важно)
+
+Между `bb plugin disable provider-pi` и `bb plugin install …` провайдера `pi`
+не существует: **новые ходы в pi-тредах не запускаются**. Окно — секунды,
+выполнять **вне pi-треда** (из терминала или из треда другого провайдера):
+
+```bash
+bb plugin disable provider-pi && bb plugin install /home/danila/projects/bb-plugin-pi-delegation
+bb plugin list   # pi-delegation running, provider-pi disabled
+```
+
+Существующие pi-треды при этом не удаляются и продолжают работать на форке.
+Треды, созданные на этапе 1 под id `pi-graph`, после перехвата не запускаются
+(id больше не объявлен) — это тестовые треды этапа 1.
 
 ## Проверка
 
 ```bash
-bb thread spawn --project proj_personal --provider pi-graph \
+bb thread spawn --project proj_personal --provider pi \
   --prompt "Ответь одним словом: работает" --json
-bb thread output <thread-id>   # «Работает»
-bb agent-graph --json          # тред с provider pi-graph
+bb thread output <thread-id>       # «Работает»
+bb agent-graph --json              # тред с provider pi
+```
+
+Делегация: запустить в pi-треде async-сабагента, затем
+
+```bash
+bb thread log <thread-id> --json   # workKind: delegation, шаги ребёнка
+bb agent-graph --thread <thread-id> --json   # subagent-узел
 ```
 
 ## Ресинхронизация
@@ -62,11 +86,14 @@ bb agent-graph --json          # тред с provider pi-graph
 процедуре `scripts/resync.md` (pristine → patch → install → `--check` → тесты).
 Восстановление watcher'ов после рестарта хоста и workflow-parallel — фаза 2.
 
-## Откат
+## Откат (takeover не удался или нужно вернуть builtin)
 
 ```bash
-bb plugin uninstall pi-delegation   # builtin provider-pi не затрагивается
+bb plugin remove pi-delegation        # снять форк, освобождает id pi (`remove|uninstall`, сабкоманды `delete` нет)
+bb plugin enable provider-pi          # вернуть builtin Pi
 ```
 
-Builtin `provider-pi` не отключать и не удалять — он остаётся рабочим
-контролем.
+Порядок важен: пока форк установлен, id `pi` занят. После отката pi-треды
+работают на builtin как раньше (делегации просто не видны).
+Обратное включение — снова `disable provider-pi` + `install <путь>` (см. «Окно
+переключения»).

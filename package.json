@@ -20,8 +20,8 @@
     "experimental_providers": [
       {
         "kind": "agent",
-        "id": "pi-graph",
-        "displayName": "Pi (delegation)"
+        "id": "pi",
+        "displayName": "Pi"
       }
     ],
     "server": "./dist/server.js",
