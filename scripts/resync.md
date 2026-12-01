@@ -1,6 +1,6 @@
 # Resync после обновления BB (и после правок моста)
 
-Форк: плагин `pi-delegation`, провайдер `pi-graph`. Патч — текстовые правки
+Форк: плагин `pi-delegation`, провайдер `pi`. Патч — текстовые правки
 `dist/host.js` из `scripts/patch-host.mjs` по уникальным якорям. При
 `bb plugin install` bb **ребандлит** dist (esbuild, minify+keepNames): имена
 идентификаторов меняются, строковые литералы переживают сборку. Поэтому все
@@ -72,7 +72,7 @@ case edits pi-delegation-case-v3, transport tap, close-session disposal, host wi
 5. Доустановить и проверить как в разделе A (install → `--check` → тесты).
 
 6. Повторить интеграционную проверку этапа 1 (рецепт — `test/STAGE1-RESULTS.md`):
-   свежий тред `pi-graph`, async-сабагент, `bb agent-graph`, `bb thread log --json`
+   свежий тред `pi`, async-сабагент, `bb agent-graph`, `bb thread log --json`
    (delegation open/progress/completed, child-элементы с `parentToolCallId`),
    foreground-сабагент (карточка с summary, без watcher), остановка треда с
    активным ребёнком (`bb thread stop`) → `bb plugin logs pi-delegation` без
