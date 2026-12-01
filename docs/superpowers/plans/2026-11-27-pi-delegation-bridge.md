@@ -288,7 +288,10 @@ git add src scripts test && git commit -m "feat: terminal states, lifecycle clea
 
 **Files:**
 - Modify: `package.json` (experimental_providers id: pi-graph → pi, displayName "Pi")
+- Modify: `dist/server.js` (runtime declaration id:"pi-graph"→"pi", displayName "Pi (delegation)"→"Pi"; reconcile env-контрибуцию — см. Step 1)
 - Modify: `README.md` (откат, окно переключения)
+
+> **Amendment (final review I1):** provider id захардкожен в runtime declaration dist/server.js (не только package.json). Env-контрибуция форка сейчас target "pi-graph"; при перехвате id "pi" magpie сам контрибьютит env для "pi" → форк-копия становится избыточной/конфликтной. Rollback-команда: `bb plugin remove` (НЕ `delete` — такого сабкоманда нет; remove|uninstall).
 
 **Interfaces:**
 - Consumes: проверенный форк этапа 1.
@@ -296,7 +299,7 @@ git add src scripts test && git commit -m "feat: terminal states, lifecycle clea
 
 - [ ] **Step 1: Подготовить переключение**
 
-В манифесте заменить provider id на `pi`, displayName "Pi". Commit. В README описать окно: между disable builtin и install форка pi-треды не работают; переключение выполнять вне pi-треда (терминал или тред другого провайдера).
+В манифесте заменить provider id на `pi`, displayName "Pi". В dist/server.js: runtime declaration id "pi-graph"→"pi", displayName→"Pi". Env-контрибуция: при id "pi" magpie регистрирует contributeEnv("pi") сам → удалить собственную contributeEnv-инъекцию форка (она для "pi-graph"), чтобы не дублировать/конфликтовать; ПРОВЕРИТЬ что magpie-env доходит до форк-child (BB_MAGPIE_BASE_URL/TOKEN в env pi-процесса) после перехвата — если нет, вернуть контрибуцию target "pi" и проверить отсутствие конфликта двойной регистрации. Commit. В README описать окно: между disable builtin и install форка pi-треды не работают; переключение выполнять вне pi-треда (терминал или тред другого провайдера).
 
 - [ ] **Step 2: Переключить (выполнять вне pi-треда)**
 
@@ -312,12 +315,12 @@ Expected: `bb agent-graph --json` показывает существующие 
 
 В этом треде (thr_qtnbwj29aq) или flight-informer (thr_4ibxmskaws): запустить async-сабагента.
 Run: `bb thread log <id> --json`, `bb agent-graph --thread <id> --json`.
-Expected: делегация с живыми шагами видна в существующем треде; обычный ход работает (модели, инструменты).
+Expected: делегация с живыми шагами видна в существующем треде; обычный ход работает (модели, инструменты). Дополнительно (final review rec 3): проверить что extension-UI question forms pi работают под форком (канал "provider-pi/extension-ui" унаследован от builtin, stage 1 не тестировал) — spawn pi-graph/pi тред с вопросом requiring form, убедиться что форма рендерится/отвечает.
 
 - [ ] **Step 4: Проверить откат**
 
 ```bash
-bb plugin delete pi-delegation        # снять форк (освобождает id pi)
+bb plugin remove pi-delegation        # снять форк (освобождает id pi); remove|uninstall, НЕ delete
 bb plugin enable provider-pi          # вернуть builtin
 ```
 
@@ -326,7 +329,7 @@ bb plugin enable provider-pi          # вернуть builtin
 - [ ] **Step 5: Commit**
 
 ```bash
-git add package.json README.md && git commit -m "feat: take over provider id pi; rollback documented"
+git add package.json dist/server.js README.md && git commit -m "feat: take over provider id pi; rollback documented"
 ```
 
 ---
