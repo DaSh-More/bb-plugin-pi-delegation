@@ -277,22 +277,25 @@ test("parallel runs keep their own parentRef and provider id prefixes", async ()
 });
 
 test("unregister and dispose stop emission", async () => {
-  const { root, dir } = makeRunDir();
+  const first = makeRunDir();
+  const second = makeRunDir();
   const { watcher, deltas } = makeWatcher();
   try {
-    watcher.register(delegationBinding("run-g", dir), "call-bg");
+    watcher.register(delegationBinding("run-g", first.dir), "call-bg");
     watcher.unregister("call-bg");
-    appendEvents(dir, [toolStart("call_1", "bash", { command: "ls" })]);
+    appendEvents(first.dir, [toolStart("call_1", "bash", { command: "ls" })]);
     await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
     assert.deepEqual(deltas, [], "unregistered run must not emit");
 
-    watcher.register(delegationBinding("run-h", dir), "call-bg");
+    watcher.register(delegationBinding("run-h", second.dir), "call-bg");
     watcher.dispose();
+    appendEvents(second.dir, [toolStart("call_1", "bash", { command: "ls" })]);
     await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
     assert.deepEqual(deltas, [], "disposed watcher must not emit");
   } finally {
     watcher.dispose();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(first.root, { recursive: true, force: true });
+    rmSync(second.root, { recursive: true, force: true });
   }
 });
 
