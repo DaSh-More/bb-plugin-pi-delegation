@@ -13,7 +13,7 @@ const realHost = readFileSync(join(repoRoot, "dist/host.js"), "utf8");
 // switch (captured from the re-bundled host before Task 3, minified names
 // included — the patcher captures them structurally, never hardcodes them).
 const pristineTranslator = readFileSync(
-  join(repoRoot, "test/fixtures/pristine-translator.js"),
+  join(repoRoot, "test/fixtures/pristine-translator.txt"),
   "utf8",
 );
 const baseHost = `var __prelude=0;\n${pristineTranslator}\nexport{};\n`;

@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Anchor patcher for the forked pi host bundle (dist/host.js).
-// Task 2 scope: infrastructure only — drift-checked anchors, version marker,
-// watcher module inlining. Case-block behavior edits land in Task 3/4.
+// Task 2: drift-checked anchors, version marker, watcher module inlining.
+// Task 3: delegation case-block edits (subagent → delegation open on start;
+// run binding on end → foreground summary close / background watcher
+// registration) + top-level inlining of the shapes and watcher modules.
 import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -16,8 +18,19 @@ export const ANCHORS = {
   start: 'case"tool_execution_start":{let',
   end: 'case"tool_execution_end":{let',
 };
+// The case following each anchor — bounds the block we edit.
+const NEXT_CASE = { start: ANCHORS.end, end: 'case"tool_execution_update"' };
 
 export const PATCH_MARKER = "pi-delegation-patch v1";
+export const DEFS_MARKER = "pi-delegation-defs v1";
+
+// Idempotency sentinel for the case edits: the pristine translator never
+// mentions "subagent", and string literals survive esbuild minification
+// (bb's re-bundle renames identifiers), unlike function names.
+const SENTINEL = '"subagent"';
+
+const DRIFT =
+  "anchor drift: translator block structure changed — resync scripts/patch-host.mjs with the current bundle";
 
 function assertAnchors(source) {
   for (const [name, anchor] of Object.entries(ANCHORS)) {
@@ -30,45 +43,125 @@ function assertAnchors(source) {
   }
 }
 
-export function patchHost(source, watcherSource) {
-  assertAnchors(source);
-  if (source.includes(PATCH_MARKER)) return source; // idempotent
-  // The marker must survive bb's re-bundle (install/reload re-runs esbuild on
-  // dist/): comments and unused top-level vars get stripped as dead code, so
-  // the patch block is a side-effectful globalThis assignment inside an IIFE.
-  const lines = [
-    "",
-    `/* ${PATCH_MARKER} */`,
-    `(()=>{globalThis.__piDelegationPatch="${PATCH_MARKER}";`,
-  ];
+function blockAt(source, which) {
+  const anchor = ANCHORS[which];
+  const start = source.indexOf(anchor);
+  const stop = start < 0 ? -1 : source.indexOf(NEXT_CASE[which], start + anchor.length);
+  if (start < 0 || stop < 0) throw new Error(DRIFT);
+  return { start, text: source.slice(start, stop) };
+}
+
+// Local names are esbuild-generated and change between re-bundles: capture
+// them structurally on every run and fail loudly when the shape of the block
+// no longer matches (drift), instead of hardcoding A/z/xe.
+const START_CAPTURE =
+  /^case"tool_execution_start":\{let (\w+)=\w+\.safeParse\(k\);if\(!\1\.success\)return \w+\(k,\$\);let (\w+)=\w+\(\1\.data\.toolName,\1\.data\.args,\$\?\.cwd\),\w+=\w+\(\1\.data\.toolName,\1\.data\.args,\$\?\.cwd\);return /;
+const END_CAPTURE_EVENT =
+  /^case"tool_execution_end":\{let (\w+)=\w+\.safeParse\(k\);if\(!\1\.success\)/;
+const END_CAPTURE_SHAPE = /item:(\w+),noTurnFallback:/;
+
+function editStartBlock(source) {
+  const { start, text } = blockAt(source, "start");
+  if (text.includes(SENTINEL)) return source; // already edited
+  const m = text.match(START_CAPTURE);
+  if (!m) throw new Error(DRIFT);
+  const ev = m[1]; // parsed-event var (ev.data.toolName/toolCallId/args)
+  const shape = m[2]; // classified shape var → registry store + item.open
+  // subagent → delegation shape before the registry store, so the open shape
+  // (with its background flag) is what the end block reads back.
+  const inject =
+    `if(${ev}.data.toolName===${SENTINEL})` +
+    `${shape}=delegationShapeFromArgs(${ev}.data.toolCallId,${ev}.data.args);`;
+  const head = m[0].slice(0, -"return ".length); // through the ";" before return
+  const edited = head + inject + "return " + text.slice(m[0].length);
+  return source.slice(0, start) + edited + source.slice(start + text.length);
+}
+
+function editEndBlock(source) {
+  const { start, text } = blockAt(source, "end");
+  if (text.includes(SENTINEL)) return source; // already edited
+  const ev = text.match(END_CAPTURE_EVENT);
+  const shape = text.match(END_CAPTURE_SHAPE);
+  const ret = text.indexOf(";return["); // close-delta return of the block
+  if (!ev || !shape || ret < 0) throw new Error(DRIFT);
+  const e = ev[1];
+  const item = shape[1]; // final item shape carried by the close delta
+  // Mode comes from the OPEN shape's background flag (translator registry),
+  // not from receipt text. Background + binding → register the watcher and
+  // keep the delegation open (no close delta). Foreground + binding → fall
+  // through to the normal close carrying summary. Binding null (start error)
+  // → plain fall-through close, no delegation specifics, no watcher.
+  const inject =
+    `if(${e}.data.toolName===${SENTINEL}&&${item}&&${item}.type==="delegation"){` +
+    `let __piBinding=runBindingFromResult(${e}.data.result);` +
+    `if(__piBinding){` +
+    `if(${item}.background){__piDelegationRegister(__piBinding,${e}.data.toolCallId);return[]}` +
+    `${item}={...${item},summary:summaryFromResult(${e}.data.result)}}}`;
+  const cut = ret + 1; // after the ";", before "return["
+  const edited = text.slice(0, cut) + inject + text.slice(cut);
+  return source.slice(0, start) + edited + source.slice(start + text.length);
+}
+
+function inlineModule(src) {
+  // The src modules are standalone ESM (unit tests import them); in the
+  // bundle their exports become plain top-level declarations.
+  return src.replace(/^export /gm, "").replace(/\s*$/, "\n");
+}
+
+function appendDefinitions(source, watcherSource, shapesSource) {
+  // Top-level declarations, NOT an IIFE: the translator case blocks call
+  // these functions, so they are referenced and survive esbuild tree-shaking
+  // on re-bundle (bb builds host with minify:true, keepNames:true — string
+  // literals and globalThis property names survive, identifiers get renamed).
+  const parts = ["", `/* ${PATCH_MARKER} definitions (${DEFS_MARKER}) */`];
+  if (shapesSource) parts.push("/* pi-delegation shapes (inlined) */", inlineModule(shapesSource));
   if (watcherSource) {
-    lines.push(`/* pi-delegation watcher (inlined) */`, watcherSource);
+    parts.push("/* pi-delegation watcher (inlined) */", inlineModule(watcherSource));
   }
-  lines.push(`})();`, "");
-  return source.replace(/\n*$/, "\n") + lines.join("\n");
+  // Side-effectful assignments double as re-bundle-proof sentinels. The v1
+  // marker may already be baked into a re-bundled host — don't duplicate it.
+  if (!source.includes(PATCH_MARKER)) {
+    parts.push(`globalThis.__piDelegationPatch="${PATCH_MARKER}";`);
+  }
+  parts.push(`globalThis.__piDelegationDefs="${DEFS_MARKER}";`, "");
+  return source.replace(/\n*$/, "\n") + parts.join("\n");
+}
+
+export function patchHost(source, watcherSource, shapesSource = "") {
+  assertAnchors(source);
+  let out = editEndBlock(editStartBlock(source));
+  if (!out.includes(DEFS_MARKER)) {
+    out = appendDefinitions(out, watcherSource, shapesSource);
+  }
+  return out;
 }
 
 function main(argv) {
   const hostPath = join(repoRoot, "dist/host.js");
   const watcherPath = join(repoRoot, "src/delegation-watcher.mjs");
+  const shapesPath = join(repoRoot, "src/delegation-shapes.mjs");
   const source = readFileSync(hostPath, "utf8");
 
   if (argv.includes("--check")) {
     assertAnchors(source); // throws → non-zero exit on drift
-    console.log(`ok: anchors unique, marker ${source.includes(PATCH_MARKER) ? "present" : "absent"}`);
+    const has = (needle) => (source.includes(needle) ? "present" : "absent");
+    console.log(
+      `ok: anchors unique, marker ${has(PATCH_MARKER)}, defs ${has(DEFS_MARKER)}, case edits ${has(SENTINEL)}`,
+    );
     return;
   }
 
   const watcherSource = existsSync(watcherPath) ? readFileSync(watcherPath, "utf8") : "";
-  const patched = patchHost(source, watcherSource);
+  const shapesSource = readFileSync(shapesPath, "utf8");
+  const patched = patchHost(source, watcherSource, shapesSource);
   if (patched === source) {
-    console.log(`unchanged: ${hostPath} already carries ${PATCH_MARKER}`);
+    console.log(`unchanged: ${hostPath} already carries ${DEFS_MARKER}`);
     return;
   }
   const tmpPath = `${hostPath}.tmp`;
   writeFileSync(tmpPath, patched);
   renameSync(tmpPath, hostPath); // atomic replace
-  console.log(`patched: ${hostPath} (${PATCH_MARKER})`);
+  console.log(`patched: ${hostPath} (${PATCH_MARKER} + ${DEFS_MARKER})`);
 }
 
 const isMain = process.argv[1] === fileURLToPath(import.meta.url);
