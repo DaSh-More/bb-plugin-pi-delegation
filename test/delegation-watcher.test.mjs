@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDelegationWatcher } from "../src/delegation-watcher.mjs";
+import {
+  __piDelegationObserveDeltas,
+  __piDelegationRegister,
+  __piDelegationSetHost,
+  createDelegationWatcher,
+} from "../src/delegation-watcher.mjs";
 
 // Watcher fixtures: real pi-subagents run-dir layout (status.json +
 // events.jsonl + output-0.log) in throwaway temp dirs. Event lines mirror the
@@ -416,6 +421,37 @@ test("missing run dir is tolerated until it appears", async () => {
     await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "watcher did not recover");
   } finally {
     watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("host wiring: registration tracks the thread and session.ended disposes it", async () => {
+  const { root, dir } = makeRunDir();
+  const deltas = [];
+  __piDelegationSetHost({
+    sendThreadDeltas: (_threadId, batch) => deltas.push(...batch),
+    classify: (toolName, args) => ({ type: "tool", tool: toolName, args }),
+  });
+  try {
+    const registrations = (globalThis.__piDelegationRegistrations ??= new Map());
+    __piDelegationRegister(
+      { ...delegationBinding("run-n", dir), caseVersion: "test-v" },
+      "call-bg",
+      "thr_wired",
+      "test-v",
+    );
+    assert.ok(registrations.has("call-bg"), "registration entry missing");
+    assert.equal(registrations.get("call-bg").caseVersion, "test-v");
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "ls" })]);
+    await waitFor(() => deltas.length > 0, "wired watcher emitted nothing");
+
+    __piDelegationObserveDeltas("thr_wired", [{ kind: "session.ended" }]);
+    assert.equal(registrations.has("call-bg"), false, "session.ended must drop the registration");
+    const seen = deltas.length;
+    appendEvents(dir, [toolEnd("call_1", "bash", textResult("ok"))]);
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
+    assert.equal(deltas.length, seen, "disposed thread watcher kept emitting");
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

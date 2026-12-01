@@ -164,10 +164,11 @@ export function createDelegationWatcher({
   let quietTimer = null;
   let progressTimer = null;
 
-  // A live run always needs a turn home for its child items: opens attach to
-  // the current-or-last turn, closes need an open turn. The spawning turn ends
-  // right after the launch, so the watcher takes over a synthetic background
-  // turn from that point until the last run settles (see settle()).
+  // A live run needs a turn home for its child items: opens attach to the
+  // current-or-last turn, closes need an open turn. Whenever the spawning turn
+  // closes (or the watcher needs a turn while the thread is idle), the watcher
+  // takes over a synthetic background turn and releases it again once the run
+  // goes quiet or settles (closeQuietTurn/settle).
   function openSyntheticTurn() {
     send({ kind: "turn.open" });
     for (const run of runs.values()) run.syntheticTurn = true;
@@ -471,6 +472,11 @@ export function createDelegationWatcher({
       run.done = true;
       runs.delete(id);
     }
+    if (runs.size === 0) {
+      clearQuietWindow();
+      if (progressTimer !== null) clearInterval(progressTimer);
+      progressTimer = null;
+    }
     forgetRegistration(id);
   }
 
@@ -499,15 +505,12 @@ export function __piDelegationSetHost(hooks) {
 }
 
 export function __piDelegationObserveDeltas(threadId, deltas) {
-  const watcher = watchersByThread.get(threadId);
-  if (watcher) watcher.observeHostDeltas(deltas);
-  else if (Array.isArray(deltas)) {
-    for (const delta of deltas) {
-      if (delta && (delta.kind === "session.ended" || delta.kind === "session.reset")) {
-        watchersByThread.delete(threadId);
-        return;
-      }
-    }
+  if (!Array.isArray(deltas)) return;
+  watchersByThread.get(threadId)?.observeHostDeltas(deltas);
+  // thread/stop ends the provider session; the run dirs outlive it, but nobody
+  // is left to render their deltas, so the watchers go with the session.
+  if (deltas.some((delta) => delta && delta.kind === "session.ended")) {
+    __piDelegationDisposeThread(threadId);
   }
 }
 
