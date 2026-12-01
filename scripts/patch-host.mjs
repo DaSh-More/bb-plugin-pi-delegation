@@ -23,6 +23,11 @@ const NEXT_CASE = { start: ANCHORS.end, end: 'case"tool_execution_update"' };
 
 export const PATCH_MARKER = "pi-delegation-patch v1";
 export const DEFS_MARKER = "pi-delegation-defs v1";
+// Bumped whenever the injected case-block code changes shape. Rides into the
+// bundle as a string-literal argument (literals survive esbuild minification),
+// so a host carrying older edits is detected loudly instead of silently
+// keeping stale behavior; resync = restore pristine dist/host.js + re-patch.
+export const CASE_EDITS_VERSION = "pi-delegation-case-v2";
 
 // Idempotency sentinel for the case edits: the pristine translator never
 // mentions "subagent", and string literals survive esbuild minification
@@ -79,7 +84,14 @@ function editStartBlock(source) {
 
 function editEndBlock(source) {
   const { start, text } = blockAt(source, "end");
-  if (text.includes(SENTINEL)) return source; // already edited
+  if (text.includes(SENTINEL)) {
+    if (!text.includes(CASE_EDITS_VERSION)) {
+      throw new Error(
+        `anchor drift: end block carries case edits of an older version (no ${CASE_EDITS_VERSION}) — restore pristine dist/host.js and re-run the patch`,
+      );
+    }
+    return source; // already edited with the current version
+  }
   const ev = text.match(END_CAPTURE_EVENT);
   const shape = text.match(END_CAPTURE_SHAPE);
   const ret = text.indexOf(";return["); // close-delta return of the block
@@ -87,16 +99,20 @@ function editEndBlock(source) {
   const e = ev[1];
   const item = shape[1]; // final item shape carried by the close delta
   // Mode comes from the OPEN shape's background flag (translator registry),
-  // not from receipt text. Background + binding → register the watcher and
-  // keep the delegation open (no close delta). Foreground + binding → fall
-  // through to the normal close carrying summary. Binding null (start error)
-  // → plain fall-through close, no delegation specifics, no watcher.
+  // not from receipt text. Background: runBindingFromResult (needs runId +
+  // asyncDir — only async launch receipts carry those) gates the watcher
+  // registration; with a binding the delegation stays open (no close delta),
+  // without one (start error) it falls through to the plain close.
+  // Foreground: receipts carry details WITHOUT asyncDir (pi-subagents 0.90),
+  // so the binding is null by design there — the summary is gated on
+  // !isError instead (spec: "foreground закрывается с summary из результата");
+  // isError (start error) falls through to the plain close, no summary.
   const inject =
     `if(${e}.data.toolName===${SENTINEL}&&${item}&&${item}.type==="delegation"){` +
+    `if(${item}.background){` +
     `let __piBinding=runBindingFromResult(${e}.data.result);` +
-    `if(__piBinding){` +
-    `if(${item}.background){__piDelegationRegister(__piBinding,${e}.data.toolCallId);return[]}` +
-    `${item}={...${item},summary:summaryFromResult(${e}.data.result)}}}`;
+    `if(__piBinding){__piDelegationRegister(__piBinding,${e}.data.toolCallId,"${CASE_EDITS_VERSION}");return[]}}` +
+    `else if(!${e}.data.isError){${item}={...${item},summary:summaryFromResult(${e}.data.result)}}}`;
   const cut = ret + 1; // after the ";", before "return["
   const edited = text.slice(0, cut) + inject + text.slice(cut);
   return source.slice(0, start) + edited + source.slice(start + text.length);

@@ -6,7 +6,7 @@
 // (fs.watch + polling over pi-subagents run dirs, child-event translation,
 // completion close).
 
-export function __piDelegationRegister(binding, toolCallId) {
+export function __piDelegationRegister(binding, toolCallId, caseVersion) {
   // ponytail: stub appends to an unbounded global array until Task 4 owns the
   // lifecycle; the side effect also keeps esbuild from inlining this
   // (referenced but otherwise empty) function away on re-bundle.
@@ -16,6 +16,7 @@ export function __piDelegationRegister(binding, toolCallId) {
     asyncDir: binding && binding.asyncDir,
     mode: binding && binding.mode,
     toolCallId,
+    caseVersion,
     registeredAt: Date.now(),
   });
 }
