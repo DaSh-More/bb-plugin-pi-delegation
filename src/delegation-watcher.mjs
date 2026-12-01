@@ -42,6 +42,7 @@ const OUTPUT_TAIL_BYTES = 2000;
 const LIVE_RUN_STATES = new Set(["queued", "running", "paused"]);
 const EVENTS_FILE = "events.jsonl";
 const STATUS_FILE = "status.json";
+const PROCESS_TERMINAL_FILE = "process-terminal.json";
 const OUTPUT_FILE = "output-0.log";
 
 function builtinFs() {
@@ -115,6 +116,29 @@ function readOutputTail(fs, run) {
   } catch {
     return "";
   }
+}
+
+function dirExists(fs, dir) {
+  try {
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// process-terminal.json is pi-subagents' proof that the runner process is gone
+// (src/runs/background/process-terminal.ts): a non-zero runner exit or a kill
+// signal means the run died, whatever status.json last said.
+function runnerCrashed(fs, run) {
+  const proof = readJsonFile(fs, run.asyncDir, PROCESS_TERMINAL_FILE);
+  if (!proof || proof.state !== "observed" || !Array.isArray(proof.instances)) return false;
+  return proof.instances.some(
+    (instance) =>
+      instance &&
+      instance.kind === "runner" &&
+      ((typeof instance.exitCode === "number" && instance.exitCode !== 0) ||
+        (typeof instance.signal === "string" && instance.signal !== "")),
+  );
 }
 
 function runStateOf(status) {
@@ -375,6 +399,14 @@ export function createDelegationWatcher({
 
   function tick(run) {
     if (disposed || run.done) return;
+    // pi-subagents retention removes finished run dirs. A dir that was there
+    // when the run was registered (or turned up later) and is gone now means
+    // no further events are coming: detach quietly, the run dir owns the run.
+    if (!dirExists(fs, run.asyncDir)) {
+      if (run.dirSeen) unregister(run.callId);
+      return;
+    }
+    run.dirSeen = true;
     const batch = [];
     let terminal;
     try {
@@ -399,6 +431,7 @@ export function createDelegationWatcher({
         const state = runStateOf(readJsonFile(fs, run.asyncDir, STATUS_FILE));
         if (state !== undefined && !LIVE_RUN_STATES.has(state)) terminal = delegationStatusOf(state);
       }
+      if (terminal !== "failed" && runnerCrashed(fs, run)) terminal = "failed";
     } catch {
       return; // transient run-dir IO: retry on the next tick
     }
@@ -446,6 +479,7 @@ export function createDelegationWatcher({
       offset: 0,
       openChildren: new Map(),
       stepsDone: 0,
+      dirSeen: dirExists(fs, binding.asyncDir),
       syntheticTurn: false,
       done: false,
       timer: null,
@@ -542,6 +576,10 @@ export function __piDelegationRegister(binding, toolCallId, threadId, caseVersio
   watcherFor(threadId).register({ ...binding, caseVersion }, toolCallId);
 }
 
+// The patch calls this from the host's closeThreadSession (thread/stop with
+// either intent, thread/discard, session replacement, graceful shutdown), which
+// is the one place a provider session for a thread goes away. session.ended
+// above only covers the interrupt intent.
 export function __piDelegationDisposeThread(threadId) {
   const watcher = watchersByThread.get(threadId);
   if (!watcher) return;

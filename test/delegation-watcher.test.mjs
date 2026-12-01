@@ -78,6 +78,27 @@ function deltasOfKind(deltas, kind, predicate = () => true) {
   return deltas.filter((delta) => delta.kind === kind && predicate(delta));
 }
 
+function delegationCloseOf(deltas) {
+  return deltasOfKind(deltas, "item.close", (delta) => delta.key.providerItemId === "call-bg");
+}
+
+// pi-subagents writes process-terminal.json once the runner process is gone
+// (src/runs/background/process-terminal.ts): a non-zero runner exit means the
+// run died, whatever the status file last said.
+function writeProcessTerminal(dir, exitCode) {
+  writeFileSync(
+    join(dir, "process-terminal.json"),
+    JSON.stringify({
+      version: 1,
+      state: "observed",
+      runId: "run-x",
+      runnerProcessInstanceId: "runner-1",
+      observedAt: Date.now(),
+      instances: [{ kind: "runner", processInstanceId: "runner-1", closeObservedAt: Date.now(), exitCode, signal: null }],
+    }),
+  );
+}
+
 // A live run owns a synthetic turn from register to terminal, so delta lists
 // start with turn.open; item-level assertions filter it out.
 function itemDeltas(deltas) {
@@ -310,7 +331,7 @@ test("terminal closes leftovers and stops watching (no further deltas)", async (
   }
 });
 
-test("terminal detected from status.json removes the registration", async () => {
+test("status.json stopped state closes the delegation as failed and removes the registration", async () => {
   const { root, dir } = makeRunDir();
   const { watcher, deltas } = makeWatcher();
   try {
@@ -322,11 +343,61 @@ test("terminal detected from status.json removes the registration", async () => 
 
     writeStatus(dir, { runId: "run-f", state: "stopped", turnCount: 1 });
     await waitFor(
-      () =>
-        deltasOfKind(deltas, "item.close", (delta) => delta.key.providerItemId === "call-bg").length === 1,
+      () => delegationCloseOf(deltas).length === 1,
       "status.json terminal never closed the delegation",
     );
+    const close = delegationCloseOf(deltas)[0];
+    assert.equal(close.status, "failed", "a stopped run is not a completed delegation");
+    assert.equal(close.item.type, "delegation");
+    assert.match(close.item.summary, /state: stopped, turns: 1/);
     assert.equal(registrations.has("call-bg"), false, "registration leaked after terminal");
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("status.json failed state closes the delegation as failed with a summary", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher();
+  try {
+    watcher.register(delegationBinding("run-p", dir), "call-bg");
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 9" })]);
+    await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "child item.open missing");
+
+    writeFileSync(join(dir, "output-0.log"), "child crashed on step 2\n");
+    writeStatus(dir, { runId: "run-p", state: "failed", turnCount: 2 });
+    await waitFor(() => delegationCloseOf(deltas).length === 1, "status.json failed never closed the delegation");
+    const close = delegationCloseOf(deltas)[0];
+    assert.equal(close.status, "failed");
+    assert.match(close.item.summary, /state: failed, turns: 2/);
+    assert.match(close.item.summary, /child crashed on step 2/);
+    assert.equal(deltasOfKind(deltas, "item.close", (delta) => delta.key.providerItemId === "run-p:call_1").length, 1);
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("process-terminal.json with a non-zero runner exit fails the delegation", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher();
+  try {
+    watcher.register(delegationBinding("run-q", dir), "call-bg");
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 9" })]);
+    await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "child item.open missing");
+    // the status file still claims the run is live: only the dead runner proves otherwise
+    writeStatus(dir, { runId: "run-q", state: "running", turnCount: 1 });
+
+    writeProcessTerminal(dir, 0);
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
+    assert.equal(delegationCloseOf(deltas).length, 0, "a clean runner exit is not a terminal by itself");
+
+    writeProcessTerminal(dir, 2);
+    await waitFor(() => delegationCloseOf(deltas).length === 1, "non-zero runner exit never closed the delegation");
+    const close = delegationCloseOf(deltas)[0];
+    assert.equal(close.status, "failed");
+    assert.match(close.item.summary, /state: running, turns: 1/);
   } finally {
     watcher.dispose();
     rmSync(root, { recursive: true, force: true });
@@ -419,6 +490,27 @@ test("missing run dir is tolerated until it appears", async () => {
     mkdirSync(missing);
     appendEvents(missing, [toolStart("call_1", "bash", { command: "ls" })]);
     await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "watcher did not recover");
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a run dir removed after register detaches the watcher without a delta or a throw", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher();
+  try {
+    const registrations = (globalThis.__piDelegationRegistrations ??= new Map());
+    watcher.register(delegationBinding("run-r", dir), "call-bg");
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "ls" })]);
+    await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "child item.open missing");
+    const seen = deltas.length;
+
+    // pi-subagents retention removed the finished run dir out from under us
+    rmSync(dir, { recursive: true, force: true });
+    await waitFor(() => !registrations.has("call-bg"), "watcher kept polling a deleted run dir");
+    assert.deepEqual(deltas.slice(seen), [], "detaching must not emit anything");
+    assert.doesNotThrow(() => watcher.dispose());
   } finally {
     watcher.dispose();
     rmSync(root, { recursive: true, force: true });

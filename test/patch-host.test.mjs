@@ -27,7 +27,13 @@ const pristineTranslator = readFileSync(
 // Synthetic delta transport with the same structure as the real
 // sendThreadDeltas (minified names are captured structurally, never assumed).
 const transportStub = `function sn(e,t){t.length!==0&&pi({jsonrpc:"2.0",method:m,params:{threadId:e,deltas:[...t]}})}\n`;
-const baseHost = `var __prelude=0;\n${pristineTranslator}\n${transportStub}export{};\n`;
+// closeThreadSession — the host's one choke point for dropping a thread's
+// provider session (thread/stop either intent, thread/discard, replacement,
+// graceful shutdown). Same structure as the real bundle.
+const closeSessionStub = `async function cs(e){let t=v.get(e.threadId);if(t)return t;let n=sx.get(e.threadId);if(!n)return;n.closing=!0,hv(e.message),c.pending(n);return n.session.closeGracefully(A)}\n`;
+const closeSessionHead = (fn, param, marker) =>
+  `async function ${fn}(${param}){__piDelegationDisposeThread(${param}.threadId,"${marker}");`;
+const baseHost = `var __prelude=0;\n${pristineTranslator}\n${transportStub}${closeSessionStub}export{};\n`;
 const watcherStub = "function createDelegationWatcher() { return null; }\n";
 const realShapes = readFileSync(join(repoRoot, "src/delegation-shapes.mjs"), "utf8");
 
@@ -203,6 +209,24 @@ test("patchHost tolerates a host without the delta transport (no wiring, no tap)
   const patched = patchHost(withoutTransport, watcherStub, realShapes);
   assert.ok(!patched.includes(patcher.OBSERVE_MARKER), "unexpected transport tap");
   assert.ok(!patched.includes("__piDelegationSetHost({"), "unexpected host wiring");
+});
+
+test("closeThreadSession disposes the thread watcher once, before the session goes", () => {
+  const patched = patchHost(baseHost, watcherStub, realShapes);
+  assert.ok(
+    patched.includes(closeSessionHead("cs", "e", patcher.SESSION_CLOSE_MARKER)),
+    "watcher disposal missing from closeThreadSession (thread/stop, shutdown)",
+  );
+  assert.equal(
+    patched.split(patcher.SESSION_CLOSE_MARKER).length - 1,
+    1,
+    "close-session disposal must be injected exactly once",
+  );
+});
+
+test("patchHost throws /anchor drift/ when closeThreadSession is missing", () => {
+  const withoutCloser = baseHost.replace(closeSessionStub, "");
+  assert.throws(() => patchHost(withoutCloser, watcherStub, realShapes), /anchor drift/);
 });
 
 // --- Task 3 behavior: eval the injected end-block code on real payloads -----

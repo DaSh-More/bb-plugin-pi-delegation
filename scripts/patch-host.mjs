@@ -36,6 +36,8 @@ export const CASE_EDITS_VERSION = "pi-delegation-case-v3";
 // Sentinel for the delta-transport tap (see tapSendThreadDeltas). A string
 // literal, so a re-bundled host keeps it and cannot be tapped twice.
 export const OBSERVE_MARKER = "pi-delegation-observe-v1";
+// Sentinel for the closeThreadSession disposal (see editCloseSession).
+export const SESSION_CLOSE_MARKER = "pi-delegation-session-close-v1";
 
 // Idempotency sentinel for the case edits: the pristine translator never
 // mentions "subagent", and string literals survive esbuild minification
@@ -48,6 +50,15 @@ const SENTINEL = '"subagent"';
 // the watcher can observe host turn boundaries.
 const SEND_DELTAS_CAPTURE =
   /function (\w+)\((\w+),(\w+)\)\{\3\.length!==0&&\w+\(\{jsonrpc:"2\.0",method:\w+,params:\{threadId:\2,deltas:\[\.\.\.\3\]\}\}\)/;
+
+// closeThreadSession(threadId): the host's one choke point for dropping a
+// thread's provider session — thread/stop with either intent (session.ended
+// only covers "interrupt"), thread/discard, session replacement, and graceful
+// shutdown. Watchers must die with the session they render for.
+const CLOSE_SESSION_CAPTURE = new RegExp(
+  String.raw`async function [\w$]+\(([\w$]+)\)\{([\w$]+\(\1\.threadId,"${SESSION_CLOSE_MARKER}"\);)?(?=let [\w$]+=[\w$]+\.get\(\1\.threadId\);if\([\w$]+\)return [\w$]+;let [\w$]+=[\w$]+\.get\(\1\.threadId\);if\(![\w$]+\)return;[\w$]+\.closing=!0,)`,
+  "g",
+);
 
 const DRIFT =
   "anchor drift: translator block structure changed — resync scripts/patch-host.mjs with the current bundle";
@@ -160,6 +171,23 @@ function tapSendThreadDeltas(source) {
   return source.slice(0, index) + tapped + source.slice(index + whole.length);
 }
 
+// The watcher renders a thread's background run; once the provider session is
+// gone nobody is left to close the delegation card, so the watcher goes with
+// the session (thread/stop with either intent, thread/discard, replacement,
+// graceful shutdown).
+function editCloseSession(source) {
+  const matches = [...source.matchAll(CLOSE_SESSION_CAPTURE)];
+  if (matches.length !== 1) {
+    throw new Error(
+      `anchor drift: closeThreadSession matched ${matches.length} times (expected 1) — resync scripts/patch-host.mjs with the current bundle`,
+    );
+  }
+  const [head, threadId, alreadyInjected] = matches[0];
+  if (alreadyInjected) return source;
+  const at = matches[0].index + head.length; // right after the opening brace
+  return source.slice(0, at) + `__piDelegationDisposeThread(${threadId}.threadId,"${SESSION_CLOSE_MARKER}");` + source.slice(at);
+}
+
 // Minified names the inlined modules must reuse instead of duplicating the
 // host's translation vocabulary. Null when the seamed code is absent (unit
 // fixtures) or the blocks already carry the current edits.
@@ -212,7 +240,7 @@ function appendDefinitions(source, watcherSource, shapesSource, seams) {
 export function patchHost(source, watcherSource, shapesSource = "") {
   assertAnchors(source);
   const seams = captureSeams(source);
-  let out = tapSendThreadDeltas(editEndBlock(editStartBlock(source)));
+  let out = tapSendThreadDeltas(editCloseSession(editEndBlock(editStartBlock(source))));
   if (!out.includes(DEFS_MARKER)) {
     out = appendDefinitions(out, watcherSource, shapesSource, seams);
   }
@@ -233,12 +261,13 @@ function main(argv) {
     if (!source.includes(SENTINEL)) missing.push("delegation case edits");
     if (!source.includes(CASE_EDITS_VERSION)) missing.push(CASE_EDITS_VERSION);
     if (!source.includes(OBSERVE_MARKER)) missing.push("delta transport tap");
+    if (!source.includes(SESSION_CLOSE_MARKER)) missing.push("close-session watcher disposal");
     if (!source.includes("__piDelegationSetHost")) missing.push("host wiring");
     if (missing.length > 0) {
       throw new Error(`patch check failed: missing ${missing.join(", ")} — restore pristine dist/host.js and re-run the patch`);
     }
     console.log(
-      `ok: anchors unique, ${PATCH_MARKER}, ${DEFS_MARKER}, case edits ${CASE_EDITS_VERSION}, transport tap, host wiring present`,
+      `ok: anchors unique, ${PATCH_MARKER}, ${DEFS_MARKER}, case edits ${CASE_EDITS_VERSION}, transport tap, close-session disposal, host wiring present`,
     );
     return;
   }
