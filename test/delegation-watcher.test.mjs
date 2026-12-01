@@ -564,3 +564,84 @@ test("partial trailing line is not parsed until its newline arrives", async () =
     rmSync(root, { recursive: true, force: true });
   }
 });
+// C1: a follow-up turn the user opens while the child still runs is a host
+// turn. Stale syntheticTurn flags would let the quiet window (and settle)
+// close that live turn, truncating the parent's tool flow.
+test("the quiet window never closes a host turn opened after the synthetic turn", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher({ turnQuietMs: 40, progressIntervalMs: 25 });
+  try {
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 40" })]);
+    watcher.register(delegationBinding("run-s", dir), "call-bg");
+    assert.equal(deltasOfKind(deltas, "turn.open").length, 1, "synthetic turn missing");
+    // the user sends a follow-up: the host opens its own turn mid-run
+    watcher.observeHostDeltas([{ kind: "turn.open" }]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.deepEqual(
+      deltasOfKind(deltas, "turn.boundary"),
+      [],
+      "the quiet window closed the parent's live turn",
+    );
+    // the child is still ours: its items keep opening in the host turn
+    appendEvents(dir, [toolEnd("call_1", "bash", textResult("ready"))]);
+    await waitFor(() => deltasOfKind(deltas, "item.close").length === 1, "child item.close missing");
+    assert.deepEqual(deltasOfKind(deltas, "turn.open").length, 1, "no second synthetic turn needed");
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("settling a run after the host opened a turn leaves that turn open", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher();
+  try {
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 9" })]);
+    watcher.register(delegationBinding("run-t", dir), "call-bg");
+    assert.equal(deltasOfKind(deltas, "turn.open").length, 1, "synthetic turn missing");
+    watcher.observeHostDeltas([{ kind: "turn.open" }]);
+    appendEvents(dir, [
+      { type: "subagent.run.completed", status: "complete", runId: "run-t" },
+    ]);
+    writeStatus(dir, { runId: "run-t", state: "complete", turnCount: 1 });
+    await waitFor(() => delegationCloseOf(deltas).length === 1, "delegation close missing");
+    assert.equal(delegationCloseOf(deltas)[0].status, "completed");
+    assert.deepEqual(
+      deltasOfKind(deltas, "turn.boundary"),
+      [],
+      "settle reported a boundary into the parent's live turn",
+    );
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// M1: the crash proof exists to catch a stale live status, not to overrule a
+// completion event that already landed.
+test("a completed event is not overridden by a later-dead runner", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher();
+  try {
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 9" })]);
+    watcher.register(delegationBinding("run-u", dir), "call-bg");
+    await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "child item.open missing");
+    // the runner is killed after the child reported completion and before the
+    // next tick reads both artifacts (no await between the writes: one tick)
+    writeProcessTerminal(dir, 2);
+    appendEvents(dir, [
+      toolEnd("call_1", "bash", textResult("done")),
+      { type: "subagent.run.completed", status: "complete", runId: "run-u" },
+    ]);
+    writeStatus(dir, { runId: "run-u", state: "complete", turnCount: 1 });
+    await waitFor(() => delegationCloseOf(deltas).length === 1, "delegation close missing");
+    assert.equal(
+      delegationCloseOf(deltas)[0].status,
+      "completed",
+      "the crash proof overrode a genuine completion",
+    );
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

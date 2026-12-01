@@ -244,6 +244,12 @@ export function createDelegationWatcher({
     if (!delta || typeof delta !== "object") return;
     if (delta.kind === "turn.open") {
       turnOpen = true;
+      // Whoever opens the turn owns it now: a host turn started while a child
+      // runs (a user follow-up mid-run) must not be closed by our stale run
+      // flags — neither by the quiet window nor by settle. openSyntheticTurn
+      // re-arms the flags and the quiet window after its own turn.open lands.
+      for (const run of runs.values()) run.syntheticTurn = false;
+      clearQuietWindow();
       return;
     }
     if (delta.kind === "turn.boundary" || delta.kind === "session.ended" || delta.kind === "session.reset") {
@@ -431,7 +437,10 @@ export function createDelegationWatcher({
         const state = runStateOf(readJsonFile(fs, run.asyncDir, STATUS_FILE));
         if (state !== undefined && !LIVE_RUN_STATES.has(state)) terminal = delegationStatusOf(state);
       }
-      if (terminal !== "failed" && runnerCrashed(fs, run)) terminal = "failed";
+      // The crash proof covers a status that still claims live; it must never
+      // overrule a completion event that already landed (runner killed in the
+      // narrow window between the child's own completion and the next tick).
+      if (terminal === undefined && runnerCrashed(fs, run)) terminal = "failed";
     } catch {
       return; // transient run-dir IO: retry on the next tick
     }
@@ -580,6 +589,9 @@ export function __piDelegationRegister(binding, toolCallId, threadId, caseVersio
 // either intent, thread/discard, session replacement, graceful shutdown), which
 // is the one place a provider session for a thread goes away. session.ended
 // above only covers the interrupt intent.
+// The patch calls this with a second argument (the sentinel literal
+// "pi-delegation-session-close-v1") purely as an idempotency marker for the
+// regex that injects the call; JS ignores the extra argument by design.
 export function __piDelegationDisposeThread(threadId) {
   const watcher = watchersByThread.get(threadId);
   if (!watcher) return;
