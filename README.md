@@ -97,3 +97,40 @@ bb plugin enable provider-pi          # вернуть builtin Pi
 работают на builtin как раньше (делегации просто не видны).
 Обратное включение — снова `disable provider-pi` + `install <путь>` (см. «Окно
 переключения»).
+
+## Структура репозитория
+
+- `package.json` — манифест плагина (`bb.experimental_providers`, id `pi`).
+- `dist/` — пропатченный бандл провайдера (`host.js`/`server.js`/`app.js` + meta); коммитится, path-install читает его.
+- `src/` — исходники инъекций: `delegation-shapes.mjs` (чистые хелперы), `delegation-watcher.mjs` (watcher run-каталогов pi-subagents).
+- `scripts/` — `patch-host.mjs` (якорный патч `dist/host.js` + drift-детекция), `resync.md` (процедура ресинхронизации).
+- `test/` — `node --test` юниты + фикстуры; `STAGE1-RESULTS.md` (прогон а–ж).
+- `icons/` — иконка провайдера.
+- `docs/superpowers/` — спек и план проекта.
+- `docs/dev-log/` — отчёты задач, ревью-вердикты, ledger (история разработки).
+
+## Разработка
+
+Патч — текстовые правки minified `dist/host.js` по уникальным структурным якорям
+(`case"tool_execution_start":{let` / `case"tool_execution_end":{let`); minified-имена
+захватываются regex и не хардкодятся; сентинели — строковые литералы (переживают
+esbuild-ребандл). Инъекции должны быть используемыми: esbuild вырезает
+неиспользуемый top-level код.
+
+```bash
+node --test test/delegation-shapes.test.mjs test/delegation-watcher.test.mjs test/patch-host.test.mjs
+node scripts/patch-host.mjs --check
+```
+
+После правок `src/` — ресинхронизация по `scripts/resync.md`: restore pristine →
+patch → install → `--check` → тесты. Восстановление watcher'ов после рестарта
+хоста и workflow-parallel multi-child — фаза 2.
+
+## Происхождение и лицензия
+
+Локальный экспериментальный форк встроенного провайдера `provider-pi` из bb
+(BB 0.49.0, plugin SDK 0.6.132). `dist/` содержит производный минифицированный
+бандл bb; права на исходный код bb остаются за bb. Форк предназначен для
+личного/локального использования и не предназначен для распространения как
+самостоятельный open-source плагин. Патч-исходники (`src/`, `scripts/`) —
+оригинальная работа проекта.
