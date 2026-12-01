@@ -19,6 +19,9 @@ shapes в бандл не попадут. Всегда восстанавлив�
 ```bash
 cd /home/danila/projects/bb-plugin-pi-delegation
 git show 01e1c9b:dist/host.js > dist/host.js   # pristine-база BB 0.49.0 (без case-правок)
+# альтернатива при rebase без 01e1c9b в истории (и другие BB-версии):
+#   cp /opt/bb/resources/app.asar.unpacked/node_modules/bb-app/server/dist/builtin-plugins/provider-pi/dist/host.js dist/host.js
+#   (свежий builtin-бандл, читать из /opt/bb можно; section B описывает смену версии)
 node scripts/patch-host.mjs                    # якоря + case-правки + tap + close-session + defs
 node --check dist/host.js
 bb plugin install /home/danila/projects/bb-plugin-pi-delegation --yes   # ребандл + рестарт
