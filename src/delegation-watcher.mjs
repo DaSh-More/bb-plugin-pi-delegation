@@ -144,6 +144,15 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
   let turnOpen = false;
   let disposed = false;
 
+  // A live run always needs a turn home for its child items: opens attach to
+  // the current-or-last turn, closes need an open turn. The spawning turn ends
+  // right after the launch, so the watcher takes over a synthetic background
+  // turn from that point until the last run settles (see settle()).
+  function openSyntheticTurn() {
+    send({ kind: "turn.open" });
+    for (const run of runs.values()) run.syntheticTurn = true;
+  }
+
   function observeDelta(delta) {
     if (!delta || typeof delta !== "object") return;
     if (delta.kind === "turn.open") {
@@ -154,6 +163,7 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
       turnOpen = false;
       // whatever closes the open turn also closes ours
       for (const run of runs.values()) run.syntheticTurn = false;
+      if (delta.kind === "turn.boundary" && runs.size > 0) openSyntheticTurn();
     }
   }
 
@@ -253,10 +263,7 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
     const needsTurn = batch.some(
       (delta) => (delta.kind === "item.open" || delta.kind === "item.close") && delta.key?.parentRef !== undefined,
     );
-    if (needsTurn && !turnOpen) {
-      send({ kind: "turn.open" });
-      run.syntheticTurn = true;
-    }
+    if (needsTurn && !turnOpen) openSyntheticTurn();
     for (const delta of batch) send(delta);
   }
 
@@ -280,9 +287,11 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
     run.done = true;
     runs.delete(run.callId);
     forgetRegistration(run.callId);
-    // The synthetic turn belongs to the run: close it once the delegation and
-    // its children are down. A host turn is never closed here.
-    if (run.syntheticTurn && turnOpen) {
+    // The synthetic turn belongs to the runs, not to one of them: close it when
+    // the delegation and its children are down and no sibling run still needs
+    // it. A host turn is never closed here. Settling is reported on the batch's
+    // item.close, so a skipped boundary leaves nothing dangling.
+    if (run.syntheticTurn && turnOpen && runs.size === 0) {
       send({ kind: "turn.boundary", status });
       run.syntheticTurn = false;
     }
@@ -376,6 +385,7 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
       caseVersion: typeof binding.caseVersion === "string" ? binding.caseVersion : "",
       registeredAt: Date.now(),
     });
+    if (!turnOpen) openSyntheticTurn();
     watchRun(run);
   }
 

@@ -73,6 +73,12 @@ function deltasOfKind(deltas, kind, predicate = () => true) {
   return deltas.filter((delta) => delta.kind === kind && predicate(delta));
 }
 
+// A live run owns a synthetic turn from register to terminal, so delta lists
+// start with turn.open; item-level assertions filter it out.
+function itemDeltas(deltas) {
+  return deltas.filter((delta) => delta.kind.startsWith("item."));
+}
+
 test("child tool events open and close nested items with the run-prefixed key", async () => {
   const { root, dir } = makeRunDir();
   const { watcher, deltas } = makeWatcher();
@@ -158,6 +164,36 @@ test("an open host turn is reused and left open (no synthetic turn)", async () =
     );
     assert.equal(deltasOfKind(deltas, "turn.open").length, 0, "must not open a turn while one is open");
     assert.equal(deltasOfKind(deltas, "turn.boundary").length, 0, "must not close a host turn");
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the host turn boundary hands the live run a synthetic turn of its own", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher();
+  try {
+    watcher.observeHostDeltas([{ kind: "turn.open" }]);
+    deltas.length = 0;
+    watcher.register(delegationBinding("run-l", dir), "call-bg");
+    assert.equal(deltasOfKind(deltas, "turn.open").length, 0, "must reuse the open host turn");
+    watcher.observeHostDeltas([{ kind: "turn.boundary", status: "completed" }]);
+    assert.equal(
+      deltasOfKind(deltas, "turn.open").length,
+      1,
+      "a live run must reclaim a turn when the spawning turn closes",
+    );
+    appendEvents(dir, [
+      toolStart("call_1", "bash", { command: "ls" }),
+      toolEnd("call_1", "bash", textResult("ok")),
+      { type: "subagent.run.completed", status: "complete", runId: "run-l" },
+    ]);
+    await waitFor(
+      () => deltasOfKind(deltas, "turn.boundary").length === 1,
+      "the reclaimed turn was never closed at terminal",
+    );
+    assert.equal(deltasOfKind(deltas, "turn.boundary")[0].status, "completed");
   } finally {
     watcher.dispose();
     rmSync(root, { recursive: true, force: true });
@@ -285,13 +321,13 @@ test("unregister and dispose stop emission", async () => {
     watcher.unregister("call-bg");
     appendEvents(first.dir, [toolStart("call_1", "bash", { command: "ls" })]);
     await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
-    assert.deepEqual(deltas, [], "unregistered run must not emit");
+    assert.deepEqual(itemDeltas(deltas), [], "unregistered run must not emit");
 
     watcher.register(delegationBinding("run-h", second.dir), "call-bg");
     watcher.dispose();
     appendEvents(second.dir, [toolStart("call_1", "bash", { command: "ls" })]);
     await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
-    assert.deepEqual(deltas, [], "disposed watcher must not emit");
+    assert.deepEqual(itemDeltas(deltas), [], "disposed watcher must not emit");
   } finally {
     watcher.dispose();
     rmSync(first.root, { recursive: true, force: true });
@@ -329,7 +365,7 @@ test("missing run dir is tolerated until it appears", async () => {
   try {
     watcher.register(delegationBinding("run-j", missing), "call-bg");
     await new Promise((resolve) => setTimeout(resolve, POLL_MS * 3));
-    assert.deepEqual(deltas, [], "missing dir must not emit");
+    assert.deepEqual(itemDeltas(deltas), [], "missing dir must not emit");
     mkdirSync(missing);
     appendEvents(missing, [toolStart("call_1", "bash", { command: "ls" })]);
     await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "watcher did not recover");
@@ -347,7 +383,7 @@ test("partial trailing line is not parsed until its newline arrives", async () =
     const line = JSON.stringify(toolStart("call_1", "bash", { command: "ls" }));
     appendFileSync(join(dir, "events.jsonl"), line.slice(0, 20));
     await new Promise((resolve) => setTimeout(resolve, POLL_MS * 4));
-    assert.deepEqual(deltas, [], "partial line must not be parsed");
+    assert.deepEqual(itemDeltas(deltas), [], "partial line must not be parsed");
     appendFileSync(join(dir, "events.jsonl"), `${line.slice(20)}\n`);
     await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "completed line never parsed");
   } finally {
