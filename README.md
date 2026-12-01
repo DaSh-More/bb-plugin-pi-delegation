@@ -56,6 +56,12 @@ bb thread output <thread-id>   # «Работает»
 bb agent-graph --json          # тред с provider pi-graph
 ```
 
+## Ресинхронизация
+
+После правок `src/`/`scripts/` и после обновления BB бандл пересобирается по
+процедуре `scripts/resync.md` (pristine → patch → install → `--check` → тесты).
+Восстановление watcher'ов после рестарта хоста и workflow-parallel — фаза 2.
+
 ## Откат
 
 ```bash
