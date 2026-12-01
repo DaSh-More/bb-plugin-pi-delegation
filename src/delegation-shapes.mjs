@@ -29,6 +29,14 @@ function labelFromArgs(args) {
   return (lastSpace > 0 ? cut.slice(0, lastSpace) : cut) + "…";
 }
 
+// Management calls on the subagent tool (guide/list/status/models/…) reuse
+// the same tool name but spawn nothing, so they must stay a generic tool row
+// instead of opening a delegation card. Real launches carry task/agent and no
+// action.
+export function delegationIsManagementCall(args) {
+  return !!args && typeof args === "object" && args.action !== undefined;
+}
+
 // tool_execution_end result → run binding, or null when there is nothing to watch
 export function runBindingFromResult(result) {
   if (!result || typeof result !== "object" || result.isError === true) return null;

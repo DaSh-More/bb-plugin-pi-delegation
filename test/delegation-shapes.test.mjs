@@ -5,6 +5,7 @@ import {
   runBindingFromResult,
   summaryFromResult,
   summaryFromRun,
+  delegationIsManagementCall,
 } from "../src/delegation-shapes.mjs";
 
 test("delegationShapeFromArgs: explicit label + async", () => {
@@ -87,4 +88,18 @@ test("summaryFromRun: includes status head and output tail", () => {
 test("summaryFromRun: null status → non-empty placeholder", () => {
   const s = summaryFromRun(null, "");
   assert.ok(typeof s === "string" && s.length > 0);
+});
+
+test("delegationIsManagementCall: subagent actions keep the generic tool row", () => {
+  assert.equal(delegationIsManagementCall({ action: "guide" }), true);
+  assert.equal(delegationIsManagementCall({ action: "status" }), true);
+  assert.equal(delegationIsManagementCall({ action: "list" }), true);
+  assert.equal(delegationIsManagementCall({ action: "models" }), true);
+});
+
+test("delegationIsManagementCall: real launches (task/agent, no action) delegate", () => {
+  assert.equal(delegationIsManagementCall({ task: "read five files", agent: "worker" }), false);
+  assert.equal(delegationIsManagementCall({ task: "x" }), false);
+  assert.equal(delegationIsManagementCall({}), false);
+  assert.equal(delegationIsManagementCall(null), false);
 });
