@@ -181,7 +181,11 @@ test("the host turn boundary hands the live run a synthetic turn of its own", as
     watcher.observeHostDeltas([{ kind: "turn.boundary", status: "completed" }]);
     assert.equal(
       deltasOfKind(deltas, "turn.open").length,
-      1,
+      0,
+      "the reclaimed turn must not overtake the boundary that closed it",
+    );
+    await waitFor(
+      () => deltasOfKind(deltas, "turn.open").length === 1,
       "a live run must reclaim a turn when the spawning turn closes",
     );
     appendEvents(dir, [
@@ -194,6 +198,47 @@ test("the host turn boundary hands the live run a synthetic turn of its own", as
       "the reclaimed turn was never closed at terminal",
     );
     assert.equal(deltasOfKind(deltas, "turn.boundary")[0].status, "completed");
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a quiet child releases the synthetic turn while progress keeps the card live", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher({ turnQuietMs: 40, progressIntervalMs: 25 });
+  try {
+    watcher.register(delegationBinding("run-m", dir), "call-bg");
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 40" })]);
+    await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "child item.open missing");
+    await waitFor(
+      () => deltasOfKind(deltas, "turn.boundary").length === 1,
+      "the quiet window never released the synthetic turn",
+    );
+    // one close only: the boundary must not be followed by a self-reopened turn
+    assert.equal(deltasOfKind(deltas, "turn.open").length, 1, "the quiet close reopened the turn");
+    const progressAfterQuiet = deltasOfKind(deltas, "item.progress").length;
+    await waitFor(
+      () => deltasOfKind(deltas, "item.progress").length > progressAfterQuiet,
+      "thread-scoped progress stopped during the quiet gap",
+    );
+    assert.equal(
+      deltasOfKind(deltas, "item.progress").at(-1).key.providerItemId,
+      "call-bg",
+      "progress must stay thread-scoped on the delegation",
+    );
+
+    appendEvents(dir, [
+      toolEnd("call_1", "bash", textResult("ready")),
+      { type: "subagent.run.completed", status: "complete", runId: "run-m" },
+    ]);
+    await waitFor(
+      () => deltasOfKind(deltas, "item.close", (delta) => delta.key.providerItemId === "call-bg").length === 1,
+      "delegation close missing after the quiet gap",
+    );
+    const opens = deltasOfKind(deltas, "turn.open").length;
+    const closes = deltasOfKind(deltas, "turn.boundary").length;
+    assert.equal(opens, closes, `unbalanced synthetic turns: ${opens} open / ${closes} closed`);
   } finally {
     watcher.dispose();
     rmSync(root, { recursive: true, force: true });

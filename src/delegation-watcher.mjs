@@ -16,12 +16,22 @@
 // Late child items (the spawning turn already ended) need a turn home: the BB
 // delta assembler requires a turn for non-thread-attached items and rejects
 // closes without one (provider-bridge-protocol/src/assembler/delta-assembler.ts),
-// so the watcher opens a synthetic background turn and closes it at the run
-// terminal — the same pattern claude-code uses for backgrounded tasks
-// (buildClaudeTaskOpenDeltas).
+// so the watcher opens a synthetic background turn around child activity — the
+// same pattern claude-code uses for backgrounded tasks
+// (buildClaudeTaskOpenDeltas). That turn is held only while child events flow
+// and closed after turnQuietMs of silence, so a background run never keeps the
+// thread busy: the delegation card stays visible through thread-scoped progress
+// deltas instead (BB renders items of a closed turn as "interrupted").
 import { summaryFromRun, summaryFromResult } from "./delegation-shapes.mjs";
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
+// Silence after which the synthetic turn is closed; reopened by the next child
+// event batch. Keeps background runs from holding the thread "running" while
+// the child is quiet (e.g. a long bash call).
+const DEFAULT_TURN_QUIET_MS = 5000;
+// Thread-scoped delegation progress cadence, so the card keeps showing the run
+// while its steps render as interrupted in a closed turn.
+const DEFAULT_PROGRESS_INTERVAL_MS = 10000;
 const OUTPUT_TAIL_BYTES = 2000;
 // pi-subagents: a run is terminal whenever it is not queued/running/paused
 // (src/runs/background/active-run-index.js: isTerminalAsyncState).
@@ -137,12 +147,22 @@ function delegationStatusOf(status) {
   return status === "complete" ? "completed" : "failed";
 }
 
-export function createDelegationWatcher({ emit, classify = defaultClassify, pollIntervalMs = DEFAULT_POLL_INTERVAL_MS }) {
+export function createDelegationWatcher({
+  emit,
+  classify = defaultClassify,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+  turnQuietMs = DEFAULT_TURN_QUIET_MS,
+  progressIntervalMs = DEFAULT_PROGRESS_INTERVAL_MS,
+}) {
   if (typeof emit !== "function") throw new Error("createDelegationWatcher: emit must be a function");
   const fs = builtinFs();
   const runs = new Map(); // callId → run state
   let turnOpen = false;
   let disposed = false;
+  let syntheticTurnPending = false;
+  let suppressSyntheticTurn = false;
+  let quietTimer = null;
+  let progressTimer = null;
 
   // A live run always needs a turn home for its child items: opens attach to
   // the current-or-last turn, closes need an open turn. The spawning turn ends
@@ -151,6 +171,44 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
   function openSyntheticTurn() {
     send({ kind: "turn.open" });
     for (const run of runs.values()) run.syntheticTurn = true;
+    touchQuietWindow();
+  }
+
+  function touchQuietWindow() {
+    if (quietTimer !== null) clearTimeout(quietTimer);
+    quietTimer = setTimeout(closeQuietTurn, turnQuietMs);
+    quietTimer.unref?.();
+  }
+
+  function clearQuietWindow() {
+    if (quietTimer === null) return;
+    clearTimeout(quietTimer);
+    quietTimer = null;
+  }
+
+  // A quiet child (long tool call) must not keep the thread busy: close the
+  // turn and let thread-scoped progress carry the delegation until the next
+  // child event batch reopens it.
+  function closeQuietTurn() {
+    quietTimer = null;
+    if (disposed || !turnOpen) return;
+    if (![...runs.values()].some((run) => run.syntheticTurn)) return; // a host turn
+    suppressSyntheticTurn = true;
+    send({ kind: "turn.boundary", status: "completed" });
+    suppressSyntheticTurn = false;
+  }
+
+  // The host turn boundary is observed while the transport is still sending
+  // that very batch, so the synthetic turn has to be requested after it lands —
+  // otherwise turn.open would reuse the turn that is about to close.
+  function scheduleSyntheticTurn() {
+    if (syntheticTurnPending) return;
+    syntheticTurnPending = true;
+    queueMicrotask(() => {
+      syntheticTurnPending = false;
+      if (disposed || runs.size === 0 || turnOpen) return;
+      openSyntheticTurn();
+    });
   }
 
   function observeDelta(delta) {
@@ -163,7 +221,7 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
       turnOpen = false;
       // whatever closes the open turn also closes ours
       for (const run of runs.values()) run.syntheticTurn = false;
-      if (delta.kind === "turn.boundary" && runs.size > 0) openSyntheticTurn();
+      if (delta.kind === "turn.boundary" && !suppressSyntheticTurn) scheduleSyntheticTurn();
     }
   }
 
@@ -243,6 +301,13 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
     };
   }
 
+  function emitLiveProgress() {
+    if (disposed) return;
+    for (const run of runs.values()) {
+      if (!run.done) send(progressDelta(run));
+    }
+  }
+
   function stopWatching(run) {
     if (run.timer !== null) clearInterval(run.timer);
     run.timer = null;
@@ -265,6 +330,7 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
     );
     if (needsTurn && !turnOpen) openSyntheticTurn();
     for (const delta of batch) send(delta);
+    if (needsTurn && turnOpen && [...runs.values()].some((other) => other.syntheticTurn)) touchQuietWindow();
   }
 
   function appendRunClose(run, status, batch) {
@@ -287,6 +353,11 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
     run.done = true;
     runs.delete(run.callId);
     forgetRegistration(run.callId);
+    if (runs.size === 0) {
+      clearQuietWindow();
+      if (progressTimer !== null) clearInterval(progressTimer);
+      progressTimer = null;
+    }
     // The synthetic turn belongs to the runs, not to one of them: close it when
     // the delegation and its children are down and no sibling run still needs
     // it. A host turn is never closed here. Settling is reported on the batch's
@@ -385,7 +456,10 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
       caseVersion: typeof binding.caseVersion === "string" ? binding.caseVersion : "",
       registeredAt: Date.now(),
     });
-    if (!turnOpen) openSyntheticTurn();
+    if (progressTimer === null) {
+      progressTimer = setInterval(emitLiveProgress, progressIntervalMs);
+      progressTimer.unref?.();
+    }
     watchRun(run);
   }
 
@@ -402,6 +476,9 @@ export function createDelegationWatcher({ emit, classify = defaultClassify, poll
 
   function dispose() {
     disposed = true;
+    clearQuietWindow();
+    if (progressTimer !== null) clearInterval(progressTimer);
+    progressTimer = null;
     for (const run of [...runs.values()]) unregister(run.callId);
   }
 
