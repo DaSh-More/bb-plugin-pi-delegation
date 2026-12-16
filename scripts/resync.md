@@ -5,14 +5,15 @@
 `bb plugin install` bb **ребандлит** dist (esbuild, minify+keepNames): имена
 идентификаторов меняются, строковые литералы переживают сборку. Поэтому все
 маркеры патча — строковые литералы (`pi-delegation-patch v1`,
-`pi-delegation-defs v2`, `pi-delegation-case-v3`, `pi-delegation-observe-v1`,
+`pi-delegation-defs v3`, `pi-delegation-case-v3`, `pi-delegation-observe-v2`,
 `pi-delegation-session-close-v1`), а minified-имена (`classify`,
 `sendThreadDeltas`, `closeThreadSession`) захватываются структурно на каждом
 прогоне.
 
 Правило: **никогда не патчить уже пересобранный `dist/host.js`**. В нём стоит
-`pi-delegation-defs v2`, и `patchHost` не переинлайнит `src/` — правки watcher/
-shapes в бандл не попадут. Всегда восстанавливать pristine-базу и патчить заново.
+`pi-delegation-defs v3`, и `patchHost` не переинлайнит `src/` — правки watcher/
+shapes в бандл не попадут (`patchHost` падает с `anchor drift: host carries
+inlined definitions ...`). Всегда восстанавливать pristine-базу и патчить заново.
 
 ## A. Рутинный re-patch (изменился `src/` или `scripts/`, BB тот же)
 
@@ -30,7 +31,7 @@ node --test test/delegation-shapes.test.mjs test/delegation-watcher.test.mjs tes
 git status --short                             # dist/* пересобран bb — коммитим
 ```
 
-`--check` печатает `ok: anchors unique, pi-delegation-patch v1, pi-delegation-defs v2,
+`--check` печатает `ok: anchors unique, pi-delegation-patch v1, pi-delegation-defs v3,
 case edits pi-delegation-case-v3, transport tap, close-session disposal, host wiring present`.
 Любой отсутствующий маркер — не патчить поверх, а повторить с шага `git show`.
 

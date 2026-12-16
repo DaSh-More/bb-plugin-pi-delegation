@@ -25,7 +25,12 @@ export const ANCHORS = {
 const NEXT_CASE = { start: ANCHORS.end, end: 'case"tool_execution_update"' };
 
 export const PATCH_MARKER = "pi-delegation-patch v1";
-export const DEFS_MARKER = "pi-delegation-defs v2";
+// Bumped whenever the inlined src/ modules change shape: a host carrying an
+// older inlined watcher/shapes must be restored to pristine and re-patched
+// instead of being patched over (the patcher refuses it loudly).
+// v3: the watcher holds the turn open with turn.mainRun idle instead of
+// closing it on silence (claude-code holdTurnForBackgroundWork).
+export const DEFS_MARKER = "pi-delegation-defs v3";
 // Bumped whenever the injected case-block code changes shape. Rides into the
 // bundle as a string-literal argument (literals survive esbuild minification),
 // so a host carrying older edits is detected loudly instead of silently
@@ -35,7 +40,9 @@ export const DEFS_MARKER = "pi-delegation-defs v2";
 export const CASE_EDITS_VERSION = "pi-delegation-case-v3";
 // Sentinel for the delta-transport tap (see tapSendThreadDeltas). A string
 // literal, so a re-bundled host keeps it and cannot be tapped twice.
-export const OBSERVE_MARKER = "pi-delegation-observe-v1";
+// v2: the tap assigns the watcher's returned batch back onto the transport
+// argument, so the watcher can hold a host turn boundary.
+export const OBSERVE_MARKER = "pi-delegation-observe-v2";
 // Sentinel for the closeThreadSession disposal (see editCloseSession).
 export const SESSION_CLOSE_MARKER = "pi-delegation-session-close-v1";
 
@@ -47,7 +54,7 @@ const SENTINEL = '"subagent"';
 // The bridge's delta transport: sendThreadDeltas(threadId, deltas) →
 // {jsonrpc:"2.0",method:"thread/delta",params:{threadId,deltas}}. Every delta
 // the host emits for a thread passes through it, which makes it the one place
-// the watcher can observe host turn boundaries.
+// the watcher can observe host turn boundaries and hold the turn open.
 const SEND_DELTAS_CAPTURE =
   /function (\w+)\((\w+),(\w+)\)\{\3\.length!==0&&\w+\(\{jsonrpc:"2\.0",method:\w+,params:\{threadId:\2,deltas:\[\.\.\.\3\]\}\}\)/;
 
@@ -163,9 +170,11 @@ function tapSendThreadDeltas(source) {
   }
   const [whole, , threadId, deltas] = matches[0];
   if (whole.includes(OBSERVE_MARKER)) return source; // already tapped
+  // Assign, don't just call: the watcher returns the batch to forward (a held
+  // turn boundary is dropped there, mainRun deltas are injected).
   const tapped = whole.replace(
     "{",
-    `{__piDelegationObserveDeltas(${threadId},${deltas},"${OBSERVE_MARKER}");`,
+    `{${deltas}=__piDelegationObserveDeltas(${threadId},${deltas},"${OBSERVE_MARKER}");`,
   );
   const index = matches[0].index;
   return source.slice(0, index) + tapped + source.slice(index + whole.length);
@@ -237,8 +246,23 @@ function appendDefinitions(source, watcherSource, shapesSource, seams) {
   return source.replace(/\n*$/, "\n") + parts.join("\n");
 }
 
+// A host that already carries inlined definitions of an older version cannot
+// be patched over: appendDefinitions would inline a second copy of the modules
+// next to the stale one. Resync means pristine base + patch.
+const OLD_DEFS_CAPTURE = /pi-delegation-defs v(\d+)/;
+
+function assertNoStaleDefs(source) {
+  const found = source.match(OLD_DEFS_CAPTURE);
+  if (found !== null && found[0] !== DEFS_MARKER) {
+    throw new Error(
+      `anchor drift: host carries inlined definitions ${found[0]} (expected ${DEFS_MARKER}) — restore pristine dist/host.js and re-run the patch`,
+    );
+  }
+}
+
 export function patchHost(source, watcherSource, shapesSource = "") {
   assertAnchors(source);
+  assertNoStaleDefs(source);
   const seams = captureSeams(source);
   let out = tapSendThreadDeltas(editCloseSession(editEndBlock(editStartBlock(source))));
   if (!out.includes(DEFS_MARKER)) {

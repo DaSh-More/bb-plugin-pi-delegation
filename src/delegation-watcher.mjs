@@ -17,24 +17,21 @@
 // call id); the delegation itself gets thread-scoped progress and a final
 // thread-scoped close carrying summaryFromRun(status, output tail).
 //
-// Late child items (the spawning turn already ended) need a turn home: the BB
-// delta assembler requires a turn for non-thread-attached items and rejects
-// closes without one (provider-bridge-protocol/src/assembler/delta-assembler.ts),
-// so the watcher opens a synthetic background turn around child activity — the
-// same pattern claude-code uses for backgrounded tasks
-// (buildClaudeTaskOpenDeltas). That turn is held only while child events flow
-// and closed after turnQuietMs of silence, so a background run never keeps the
-// thread busy: the delegation card stays visible through thread-scoped progress
-// deltas instead (BB renders items of a closed turn as "interrupted").
+// Child items need a turn home: the BB delta assembler requires a turn for
+// non-thread-attached items and rejects closes without one
+// (provider-bridge-protocol/src/assembler/delta-assembler.ts). So while a run is
+// live the watcher holds the turn open the way claude-code does for backgrounded
+// tasks (holdTurnForBackgroundWork): the host's turn boundary is replaced by
+// `turn.mainRun state:idle`, which keeps the delegation rendering as running
+// (BB renders the items of a closed turn as "interrupted") while BB hands the
+// thread's input back — the server dispatches queued messages on mainRun idle
+// inside an open turn. The turn closes when the last run settles, and a host
+// main run that starts in the held turn resumes it (claude-code resumeMainRun).
 import { summaryFromRun, summaryFromResult } from "./delegation-shapes.mjs";
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
-// Silence after which the synthetic turn is closed; reopened by the next child
-// event batch. Keeps background runs from holding the thread "running" while
-// the child is quiet (e.g. a long bash call).
-const DEFAULT_TURN_QUIET_MS = 5000;
-// Thread-scoped delegation progress cadence, so the card keeps showing the run
-// while its steps render as interrupted in a closed turn.
+// Thread-scoped delegation progress cadence, so the card keeps showing the live
+// step count while the child is quiet.
 const DEFAULT_PROGRESS_INTERVAL_MS = 10000;
 const OUTPUT_TAIL_BYTES = 2000;
 // pi-subagents: a run is terminal whenever it is not queued/running/paused
@@ -179,98 +176,123 @@ export function createDelegationWatcher({
   emit,
   classify = defaultClassify,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
-  turnQuietMs = DEFAULT_TURN_QUIET_MS,
   progressIntervalMs = DEFAULT_PROGRESS_INTERVAL_MS,
+  // The host opens its turn before a background launch registers, so the
+  // watcher is born inside a turn it never saw open (host wiring passes true).
+  hostTurnOpen = false,
 }) {
   if (typeof emit !== "function") throw new Error("createDelegationWatcher: emit must be a function");
   const fs = builtinFs();
   const runs = new Map(); // callId → run state
-  let turnOpen = false;
+  let turnOpen = hostTurnOpen;
+  // The open turn's main run is held idle by a live background run
+  // (claude-code mainRunIdle): the turn stays open, only the input is free.
+  let held = false;
+  // Deltas the watcher sends itself come back through the transport tap; they
+  // are observed here already and must not be read as host turn movement again.
+  let emittingSelf = false;
   let disposed = false;
-  let syntheticTurnPending = false;
-  let suppressSyntheticTurn = false;
-  let quietTimer = null;
   let progressTimer = null;
 
-  // A live run needs a turn home for its child items: opens attach to the
-  // current-or-last turn, closes need an open turn. Whenever the spawning turn
-  // closes (or the watcher needs a turn while the thread is idle), the watcher
-  // takes over a synthetic background turn and releases it again once the run
-  // goes quiet or settles (closeQuietTurn/settle).
-  function openSyntheticTurn() {
+  // claude-code holdTurnForBackgroundWork: the main run is over, the background
+  // work is not. Keep the turn open (its items would render as "interrupted" in
+  // a closed turn) and release only the input through mainRun idle — the server
+  // dispatches queued messages on that state even inside an open turn.
+  function holdMainRun() {
+    if (held) return;
+    send({ kind: "turn.mainRun", state: "idle" });
+  }
+
+  // claude-code resumeMainRun: a main run starts in the held turn (a user
+  // follow-up mid-run) — the thread is busy again, in the same turn, until its
+  // own boundary arrives.
+  function resumeMainRun() {
+    if (!held) return;
+    send({ kind: "turn.mainRun", state: "running" });
+  }
+
+  // A run needs a turn home and the thread has none (idle thread, or the host
+  // turn was already closed): open a background turn and hold it.
+  function openBackgroundTurn() {
     send({ kind: "turn.open" });
-    for (const run of runs.values()) run.syntheticTurn = true;
-    touchQuietWindow();
+    holdMainRun();
   }
 
-  function touchQuietWindow() {
-    if (quietTimer !== null) clearTimeout(quietTimer);
-    quietTimer = setTimeout(closeQuietTurn, turnQuietMs);
-    quietTimer.unref?.();
-  }
-
-  function clearQuietWindow() {
-    if (quietTimer === null) return;
-    clearTimeout(quietTimer);
-    quietTimer = null;
-  }
-
-  // A quiet child (long tool call) must not keep the thread busy: close the
-  // turn and let thread-scoped progress carry the delegation until the next
-  // child event batch reopens it.
-  function closeQuietTurn() {
-    quietTimer = null;
-    if (disposed || !turnOpen) return;
-    if (![...runs.values()].some((run) => run.syntheticTurn)) return; // a host turn
-    suppressSyntheticTurn = true;
-    send({ kind: "turn.boundary", status: "completed" });
-    suppressSyntheticTurn = false;
-  }
-
-  // The host turn boundary is observed while the transport is still sending
-  // that very batch, so the synthetic turn has to be requested after it lands —
-  // otherwise turn.open would reuse the turn that is about to close.
-  function scheduleSyntheticTurn() {
-    if (syntheticTurnPending) return;
-    syntheticTurnPending = true;
-    queueMicrotask(() => {
-      syntheticTurnPending = false;
-      if (disposed || runs.size === 0 || turnOpen) return;
-      openSyntheticTurn();
-    });
+  // The background work is down: release the turn we held so the thread can go
+  // idle. A turn the host owns while its own main run runs is never released
+  // here — its own boundary owns it (C1).
+  function releaseHeldTurn(status) {
+    if (disposed || !turnOpen || !held) return;
+    send({ kind: "turn.boundary", status });
   }
 
   function observeDelta(delta) {
     if (!delta || typeof delta !== "object") return;
     if (delta.kind === "turn.open") {
+      // Whoever opens the turn owns the main run now: a host turn started while
+      // a child runs must not be closed by our stale hold — neither by settle
+      // nor by the boundary of the turn it replaces.
       turnOpen = true;
-      // Whoever opens the turn owns it now: a host turn started while a child
-      // runs (a user follow-up mid-run) must not be closed by our stale run
-      // flags — neither by the quiet window nor by settle. openSyntheticTurn
-      // re-arms the flags and the quiet window after its own turn.open lands.
-      for (const run of runs.values()) run.syntheticTurn = false;
-      clearQuietWindow();
+      held = false;
       return;
     }
-    if (delta.kind === "turn.boundary" || delta.kind === "session.ended" || delta.kind === "session.reset") {
+    if (delta.kind === "turn.mainRun") {
+      held = delta.state === "idle";
+      return;
+    }
+    if (
+      delta.kind === "turn.boundary" ||
+      delta.kind === "session.ended" ||
+      delta.kind === "session.reset" ||
+      // a provider error that settles the turn closes it in the assembler
+      (delta.kind === "provider.error" && delta.settlesTurn === true)
+    ) {
       turnOpen = false;
-      // whatever closes the open turn also closes ours
-      for (const run of runs.values()) run.syntheticTurn = false;
-      if (delta.kind === "turn.boundary" && !suppressSyntheticTurn) scheduleSyntheticTurn();
+      held = false;
     }
   }
 
   function send(delta) {
-    emit(delta);
+    emittingSelf = true;
+    try {
+      emit(delta);
+    } finally {
+      emittingSelf = false;
+    }
     observeDelta(delta);
   }
 
-  // The bridge streams the host's own deltas through the same path, so the
-  // patched sendThreadDeltas forwards them here: it keeps turnOpen honest for
-  // parent turns the watcher never emits itself.
+  // The bridge streams the host's own deltas through the same transport, so the
+  // patched sendThreadDeltas hands every host batch here and sends the returned
+  // one (scripts/patch-host.mjs). Returns the batch to forward: while a run is
+  // live, a host turn boundary is replaced by mainRun idle
+  // (holdTurnForBackgroundWork) instead of closing the turn.
   function observeHostDeltas(deltas) {
-    if (disposed || !Array.isArray(deltas)) return;
-    for (const delta of deltas) observeDelta(delta);
+    if (disposed || !Array.isArray(deltas) || emittingSelf) return deltas;
+    const forwarded = [];
+    for (const delta of deltas) {
+      if (!delta || typeof delta !== "object") {
+        forwarded.push(delta);
+        continue;
+      }
+      if (delta.kind === "turn.open") {
+        resumeMainRun();
+        observeDelta(delta);
+        forwarded.push(delta);
+        continue;
+      }
+      if (delta.kind === "turn.boundary" && runs.size > 0) {
+        // The boundary proves the turn was open even when the watcher was
+        // created after its turn.open (registration happens inside the spawning
+        // tool call), so the hold does not depend on having seen it.
+        turnOpen = true;
+        holdMainRun(); // dropped: the turn stays open, only the input is freed
+        continue;
+      }
+      forwarded.push(delta);
+      observeDelta(delta);
+    }
+    return forwarded;
   }
 
   function shapeFor(event) {
@@ -363,9 +385,8 @@ export function createDelegationWatcher({
     const needsTurn = batch.some(
       (delta) => (delta.kind === "item.open" || delta.kind === "item.close") && delta.key?.parentRef !== undefined,
     );
-    if (needsTurn && !turnOpen) openSyntheticTurn();
+    if (needsTurn && !turnOpen) openBackgroundTurn();
     for (const delta of batch) send(delta);
-    if (needsTurn && turnOpen && [...runs.values()].some((other) => other.syntheticTurn)) touchQuietWindow();
   }
 
   function appendRunClose(run, status, batch) {
@@ -389,17 +410,13 @@ export function createDelegationWatcher({
     runs.delete(run.callId);
     forgetRegistration(run.callId);
     if (runs.size === 0) {
-      clearQuietWindow();
       if (progressTimer !== null) clearInterval(progressTimer);
       progressTimer = null;
-    }
-    // The synthetic turn belongs to the runs, not to one of them: close it when
-    // the delegation and its children are down and no sibling run still needs
-    // it. A host turn is never closed here. Settling is reported on the batch's
-    // item.close, so a skipped boundary leaves nothing dangling.
-    if (run.syntheticTurn && turnOpen && runs.size === 0) {
-      send({ kind: "turn.boundary", status });
-      run.syntheticTurn = false;
+      // The held turn belongs to the runs, not to one of them: release it when
+      // the delegation and its children are down and no sibling run still needs
+      // it. Settling is reported on the batch's item.close, so a skipped
+      // boundary leaves nothing dangling.
+      releaseHeldTurn(status);
     }
   }
 
@@ -489,7 +506,6 @@ export function createDelegationWatcher({
       openChildren: new Map(),
       stepsDone: 0,
       dirSeen: dirExists(fs, binding.asyncDir),
-      syntheticTurn: false,
       done: false,
       timer: null,
       watcher: null,
@@ -520,16 +536,17 @@ export function createDelegationWatcher({
       runs.delete(id);
     }
     if (runs.size === 0) {
-      clearQuietWindow();
       if (progressTimer !== null) clearInterval(progressTimer);
       progressTimer = null;
+      // A run that detached (its dir vanished) takes its held turn with it: an
+      // orphan hold would leave the thread "running" with nothing to render.
+      releaseHeldTurn("completed");
     }
     forgetRegistration(id);
   }
 
   function dispose() {
     disposed = true;
-    clearQuietWindow();
     if (progressTimer !== null) clearInterval(progressTimer);
     progressTimer = null;
     for (const run of [...runs.values()]) unregister(run.callId);
@@ -551,14 +568,21 @@ export function __piDelegationSetHost(hooks) {
   hostHooks = hooks;
 }
 
+// The patch (sendThreadDeltas tap) assigns the return value back onto the batch
+// it is about to send: the watcher drops the host turn boundary it holds and
+// injects its own turn.mainRun deltas. Calls carry a third argument (the
+// sentinel literal "pi-delegation-observe-v2") purely as an idempotency marker
+// for the regex that injects the tap; JS ignores it.
 export function __piDelegationObserveDeltas(threadId, deltas) {
-  if (!Array.isArray(deltas)) return;
-  watchersByThread.get(threadId)?.observeHostDeltas(deltas);
+  if (!Array.isArray(deltas)) return deltas;
+  const watcher = watchersByThread.get(threadId);
+  const forwarded = watcher ? watcher.observeHostDeltas(deltas) : deltas;
   // thread/stop ends the provider session; the run dirs outlive it, but nobody
   // is left to render their deltas, so the watchers go with the session.
   if (deltas.some((delta) => delta && delta.kind === "session.ended")) {
     __piDelegationDisposeThread(threadId);
   }
+  return forwarded;
 }
 
 function watcherFor(threadId) {
@@ -573,6 +597,10 @@ function watcherFor(threadId) {
   const watcher = createDelegationWatcher({
     emit: (delta) => hostHooks.sendThreadDeltas(threadId, [delta]),
     classify: (toolName, args) => hostHooks.classify(toolName, args),
+    // Registration runs inside the spawning tool call, i.e. inside an open host
+    // turn: child items attach to that turn (no background turn — and no
+    // mainRun idle while the parent's own run is still going).
+    hostTurnOpen: true,
   });
   watchersByThread.set(threadId, watcher);
   return watcher;

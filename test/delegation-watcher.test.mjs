@@ -99,10 +99,14 @@ function writeProcessTerminal(dir, exitCode) {
   );
 }
 
-// A live run owns a synthetic turn from register to terminal, so delta lists
-// start with turn.open; item-level assertions filter it out.
+// A live run holds the turn open (turn.open + mainRun idle), so delta lists
+// start with those; item-level assertions filter them out.
 function itemDeltas(deltas) {
   return deltas.filter((delta) => delta.kind.startsWith("item."));
+}
+
+function turnEvents(deltas) {
+  return deltas.filter((delta) => delta.kind.startsWith("turn."));
 }
 
 test("child tool events open and close nested items with the run-prefixed key", async () => {
@@ -131,7 +135,7 @@ test("child tool events open and close nested items with the run-prefixed key", 
   }
 });
 
-test("late child items open in a synthetic background turn closed at run terminal", async () => {
+test("late child items open in a held background turn released at run terminal", async () => {
   const { root, dir } = makeRunDir();
   const { watcher, deltas } = makeWatcher();
   try {
@@ -139,8 +143,12 @@ test("late child items open in a synthetic background turn closed at run termina
     appendEvents(dir, [toolStart("call_1", "read", { path: "a.md" })]);
     await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "child item.open missing");
     // Thread idle (no host turn): the items need a turn home, so the watcher
-    // opens a synthetic one first (claude-code background-task pattern).
-    assert.equal(deltas[0].kind, "turn.open", `expected turn.open first, got ${deltas[0].kind}`);
+    // opens a background turn and holds its main run idle
+    // (claude-code holdTurnForBackgroundWork): running card, free input.
+    assert.deepEqual(turnEvents(deltas), [
+      { kind: "turn.open" },
+      { kind: "turn.mainRun", state: "idle" },
+    ]);
 
     appendEvents(dir, [
       toolEnd("call_1", "read", textResult("done")),
@@ -196,7 +204,7 @@ test("an open host turn is reused and left open (no synthetic turn)", async () =
   }
 });
 
-test("the host turn boundary hands the live run a synthetic turn of its own", async () => {
+test("the host turn boundary is held open while the child runs (no close)", async () => {
   const { root, dir } = makeRunDir();
   const { watcher, deltas } = makeWatcher();
   try {
@@ -204,16 +212,13 @@ test("the host turn boundary hands the live run a synthetic turn of its own", as
     deltas.length = 0;
     watcher.register(delegationBinding("run-l", dir), "call-bg");
     assert.equal(deltasOfKind(deltas, "turn.open").length, 0, "must reuse the open host turn");
-    watcher.observeHostDeltas([{ kind: "turn.boundary", status: "completed" }]);
-    assert.equal(
-      deltasOfKind(deltas, "turn.open").length,
-      0,
-      "the reclaimed turn must not overtake the boundary that closed it",
-    );
-    await waitFor(
-      () => deltasOfKind(deltas, "turn.open").length === 1,
-      "a live run must reclaim a turn when the spawning turn closes",
-    );
+    // The spawning turn ends while the child is alive: the boundary is replaced
+    // by mainRun idle (holdTurnForBackgroundWork) — the turn stays open (the
+    // delegation keeps rendering as running) and the input is free.
+    const forwarded = watcher.observeHostDeltas([{ kind: "turn.boundary", status: "completed" }]);
+    assert.deepEqual(forwarded, [], "the held boundary must not reach the transport");
+    assert.deepEqual(deltasOfKind(deltas, "turn.boundary"), [], "the held turn was closed");
+    assert.deepEqual(turnEvents(deltas), [{ kind: "turn.mainRun", state: "idle" }]);
     appendEvents(dir, [
       toolStart("call_1", "bash", { command: "ls" }),
       toolEnd("call_1", "bash", textResult("ok")),
@@ -223,26 +228,34 @@ test("the host turn boundary hands the live run a synthetic turn of its own", as
       () => deltasOfKind(deltas, "turn.boundary").length === 1,
       "the reclaimed turn was never closed at terminal",
     );
-    assert.equal(deltasOfKind(deltas, "turn.boundary")[0].status, "completed");
+    assert.deepEqual(deltasOfKind(deltas, "turn.boundary")[0], { kind: "turn.boundary", status: "completed" });
+    assert.equal(deltasOfKind(deltas, "turn.open").length, 0, "the held turn must not be reopened");
+    const kinds = deltas.map((delta) => delta.kind);
+    assert.ok(
+      kinds.indexOf("item.open") < kinds.lastIndexOf("turn.boundary"),
+      "the child items must land inside the held turn",
+    );
   } finally {
     watcher.dispose();
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("a quiet child releases the synthetic turn while progress keeps the card live", async () => {
+test("a quiet child keeps the turn open and only frees the input", async () => {
   const { root, dir } = makeRunDir();
-  const { watcher, deltas } = makeWatcher({ turnQuietMs: 40, progressIntervalMs: 25 });
+  const { watcher, deltas } = makeWatcher({ progressIntervalMs: 25 });
   try {
     watcher.register(delegationBinding("run-m", dir), "call-bg");
     appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 40" })]);
     await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "child item.open missing");
-    await waitFor(
-      () => deltasOfKind(deltas, "turn.boundary").length === 1,
-      "the quiet window never released the synthetic turn",
-    );
-    // one close only: the boundary must not be followed by a self-reopened turn
-    assert.equal(deltasOfKind(deltas, "turn.open").length, 1, "the quiet close reopened the turn");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    // silence is not an end: the child is still working, so the turn stays open
+    // (the card renders running) and the hold keeps the input free.
+    assert.deepEqual(deltasOfKind(deltas, "turn.boundary"), [], "silence closed the held turn");
+    assert.deepEqual(turnEvents(deltas), [
+      { kind: "turn.open" },
+      { kind: "turn.mainRun", state: "idle" },
+    ]);
     const progressAfterQuiet = deltasOfKind(deltas, "item.progress").length;
     await waitFor(
       () => deltasOfKind(deltas, "item.progress").length > progressAfterQuiet,
@@ -262,9 +275,8 @@ test("a quiet child releases the synthetic turn while progress keeps the card li
       () => deltasOfKind(deltas, "item.close", (delta) => delta.key.providerItemId === "call-bg").length === 1,
       "delegation close missing after the quiet gap",
     );
-    const opens = deltasOfKind(deltas, "turn.open").length;
-    const closes = deltasOfKind(deltas, "turn.boundary").length;
-    assert.equal(opens, closes, `unbalanced synthetic turns: ${opens} open / ${closes} closed`);
+    assert.equal(deltasOfKind(deltas, "turn.boundary").length, 1, "the held turn was never released");
+    assert.deepEqual(deltas.at(-1), { kind: "turn.boundary", status: "completed" });
   } finally {
     watcher.dispose();
     rmSync(root, { recursive: true, force: true });
@@ -496,7 +508,7 @@ test("missing run dir is tolerated until it appears", async () => {
   }
 });
 
-test("a run dir removed after register detaches the watcher without a delta or a throw", async () => {
+test("a run dir removed after register detaches the watcher and releases its turn", async () => {
   const { root, dir } = makeRunDir();
   const { watcher, deltas } = makeWatcher();
   try {
@@ -506,10 +518,12 @@ test("a run dir removed after register detaches the watcher without a delta or a
     await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "child item.open missing");
     const seen = deltas.length;
 
-    // pi-subagents retention removed the finished run dir out from under us
+    // pi-subagents retention removed the finished run dir out from under us:
+    // nothing is left to render, so the held turn goes too — no orphan hold.
     rmSync(dir, { recursive: true, force: true });
     await waitFor(() => !registrations.has("call-bg"), "watcher kept polling a deleted run dir");
-    assert.deepEqual(deltas.slice(seen), [], "detaching must not emit anything");
+    assert.deepEqual(itemDeltas(deltas.slice(seen)), [], "detaching must not emit item deltas");
+    assert.deepEqual(deltas.slice(seen), [{ kind: "turn.boundary", status: "completed" }]);
     assert.doesNotThrow(() => watcher.dispose());
   } finally {
     watcher.dispose();
@@ -565,45 +579,28 @@ test("partial trailing line is not parsed until its newline arrives", async () =
   }
 });
 // C1: a follow-up turn the user opens while the child still runs is a host
-// turn. Stale syntheticTurn flags would let the quiet window (and settle)
+// turn. A stale hold would let settle (or the boundary of the turn it replaces)
 // close that live turn, truncating the parent's tool flow.
-test("the quiet window never closes a host turn opened after the synthetic turn", async () => {
-  const { root, dir } = makeRunDir();
-  const { watcher, deltas } = makeWatcher({ turnQuietMs: 40, progressIntervalMs: 25 });
-  try {
-    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 40" })]);
-    watcher.register(delegationBinding("run-s", dir), "call-bg");
-    assert.equal(deltasOfKind(deltas, "turn.open").length, 1, "synthetic turn missing");
-    // the user sends a follow-up: the host opens its own turn mid-run
-    watcher.observeHostDeltas([{ kind: "turn.open" }]);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    assert.deepEqual(
-      deltasOfKind(deltas, "turn.boundary"),
-      [],
-      "the quiet window closed the parent's live turn",
-    );
-    // the child is still ours: its items keep opening in the host turn
-    appendEvents(dir, [toolEnd("call_1", "bash", textResult("ready"))]);
-    await waitFor(() => deltasOfKind(deltas, "item.close").length === 1, "child item.close missing");
-    assert.deepEqual(deltasOfKind(deltas, "turn.open").length, 1, "no second synthetic turn needed");
-  } finally {
-    watcher.dispose();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("settling a run after the host opened a turn leaves that turn open", async () => {
+test("a host main run in the held turn takes it back and stays open (C1)", async () => {
   const { root, dir } = makeRunDir();
   const { watcher, deltas } = makeWatcher();
   try {
-    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 9" })]);
-    watcher.register(delegationBinding("run-t", dir), "call-bg");
-    assert.equal(deltasOfKind(deltas, "turn.open").length, 1, "synthetic turn missing");
-    watcher.observeHostDeltas([{ kind: "turn.open" }]);
-    appendEvents(dir, [
-      { type: "subagent.run.completed", status: "complete", runId: "run-t" },
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 40" })]);
+    watcher.register(delegationBinding("run-s", dir), "call-bg");
+    assert.deepEqual(turnEvents(deltas), [
+      { kind: "turn.open" },
+      { kind: "turn.mainRun", state: "idle" },
     ]);
-    writeStatus(dir, { runId: "run-t", state: "complete", turnCount: 1 });
+    // the user sends a follow-up: the host starts its main run in the held turn
+    const forwarded = watcher.observeHostDeltas([{ kind: "turn.open" }]);
+    assert.deepEqual(forwarded, [{ kind: "turn.open" }]);
+    assert.deepEqual(turnEvents(deltas).at(-1), { kind: "turn.mainRun", state: "running" });
+    // the child is still ours: its items keep opening in the host's live turn
+    appendEvents(dir, [toolEnd("call_1", "bash", textResult("ready"))]);
+    await waitFor(() => deltasOfKind(deltas, "item.close").length === 1, "child item.close missing");
+    // settling must not report a boundary into the parent's live turn
+    appendEvents(dir, [{ type: "subagent.run.completed", status: "complete", runId: "run-s" }]);
+    writeStatus(dir, { runId: "run-s", state: "complete", turnCount: 1 });
     await waitFor(() => delegationCloseOf(deltas).length === 1, "delegation close missing");
     assert.equal(delegationCloseOf(deltas)[0].status, "completed");
     assert.deepEqual(
@@ -611,9 +608,95 @@ test("settling a run after the host opened a turn leaves that turn open", async 
       [],
       "settle reported a boundary into the parent's live turn",
     );
+    assert.equal(deltasOfKind(deltas, "turn.open").length, 1, "no second turn was needed");
   } finally {
     watcher.dispose();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The other half of the claude-code loop: the parent's own turn ends while the
+// child still runs, so the turn is held again (mainRun idle) — same turn, free
+// input — until the last child settles.
+test("a host turn boundary re-holds the turn after the follow-up run ends", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher();
+  try {
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 9" })]);
+    watcher.register(delegationBinding("run-t", dir), "call-bg");
+    watcher.observeHostDeltas([{ kind: "turn.open" }]);
+    const forwarded = watcher.observeHostDeltas([{ kind: "turn.boundary", status: "completed" }]);
+    assert.deepEqual(forwarded, [], "the rebound boundary reached the transport");
+    assert.deepEqual(
+      turnEvents(deltas).map((delta) => `${delta.kind}:${delta.state ?? ""}`),
+      ["turn.open:", "turn.mainRun:idle", "turn.mainRun:running", "turn.mainRun:idle"],
+    );
+    appendEvents(dir, [{ type: "subagent.run.completed", status: "complete", runId: "run-t" }]);
+    writeStatus(dir, { runId: "run-t", state: "complete", turnCount: 1 });
+    await waitFor(() => delegationCloseOf(deltas).length === 1, "delegation close missing");
+    assert.equal(delegationCloseOf(deltas)[0].status, "completed");
+    assert.deepEqual(deltasOfKind(deltas, "turn.boundary"), [{ kind: "turn.boundary", status: "completed" }]);
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// host wiring passes hostTurnOpen: the watcher is created inside the spawning
+// tool call, i.e. inside a host turn whose turn.open it never saw. Child items
+// must attach to that turn — no background turn, and no mainRun idle while the
+// parent's own run is still going.
+test("a watcher started inside a host turn attaches to it", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher({ hostTurnOpen: true });
+  try {
+    watcher.register(delegationBinding("run-v", dir), "call-bg");
+    appendEvents(dir, [toolStart("call_1", "bash", { command: "sleep 9" })]);
+    await waitFor(() => deltasOfKind(deltas, "item.open").length === 1, "child item.open missing");
+    assert.deepEqual(turnEvents(deltas), [], "the host turn was replaced or held while it runs");
+    // then the spawning turn ends: held open, input freed
+    assert.deepEqual(watcher.observeHostDeltas([{ kind: "turn.boundary", status: "completed" }]), []);
+    assert.deepEqual(turnEvents(deltas), [{ kind: "turn.mainRun", state: "idle" }]);
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The watcher is created when the background launch registers — inside the
+// spawning tool call, after the host's turn.open it never observed. The first
+// boundary it sees must still hold that turn instead of closing it.
+test("a boundary holds a turn the watcher never saw open", async () => {
+  const { root, dir } = makeRunDir();
+  const { watcher, deltas } = makeWatcher();
+  try {
+    watcher.register(delegationBinding("run-w", dir), "call-bg");
+    const forwarded = watcher.observeHostDeltas([{ kind: "turn.boundary", status: "completed" }]);
+    assert.deepEqual(forwarded, [], "the spawning turn was closed instead of held");
+    assert.deepEqual(turnEvents(deltas), [{ kind: "turn.mainRun", state: "idle" }]);
+    appendEvents(dir, [
+      toolStart("call_1", "bash", { command: "ls" }),
+      toolEnd("call_1", "bash", textResult("ok")),
+      { type: "subagent.run.completed", status: "complete", runId: "run-w" },
+    ]);
+    await waitFor(() => deltasOfKind(deltas, "turn.boundary").length === 1, "the held turn was never released");
+    assert.equal(deltasOfKind(deltas, "turn.open").length, 0, "the held turn must not be replaced");
+  } finally {
+    watcher.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The tap feeds every host batch through the watcher and sends what comes back:
+// with no live run there is nothing to hold, so the batch must survive as is.
+test("host deltas pass through untouched while no run is live", () => {
+  const { watcher } = makeWatcher();
+  try {
+    watcher.observeHostDeltas([{ kind: "turn.open" }]);
+    const batch = [{ kind: "turn.boundary", status: "completed" }, { kind: "contextWindow" }];
+    assert.deepEqual(watcher.observeHostDeltas(batch), batch);
+  } finally {
+    watcher.dispose();
   }
 });
 

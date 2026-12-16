@@ -193,7 +193,22 @@ test("the delta transport is tapped once and the tap is idempotent", () => {
     tapped.indexOf(patcher.OBSERVE_MARKER) < tapped.indexOf("t.length!==0"),
     "the tap must observe before the transport sends",
   );
+  // The watcher returns the batch to forward (it holds a host turn boundary and
+  // injects its own turn.mainRun deltas), so the tap assigns it back onto the
+  // transport argument instead of calling it for its side effect.
+  assert.ok(
+    tapped.includes(`t=__piDelegationObserveDeltas(e,t,"${patcher.OBSERVE_MARKER}");`),
+    "the tap must feed the watcher's returned batch to the transport",
+  );
   assert.equal(patchHost(patched, watcherStub, realShapes), patched, "tap must be idempotent");
+});
+
+test("patchHost refuses a host carrying older inlined definitions", () => {
+  const stale = patchHost(baseHost, watcherStub, realShapes).replace(
+    patcher.DEFS_MARKER,
+    "pi-delegation-defs v2",
+  );
+  assert.throws(() => patchHost(stale, watcherStub, realShapes), /restore pristine dist\/host\.js/);
 });
 
 test("host wiring hands the bundle's delta sender and classifier to the watcher", () => {
