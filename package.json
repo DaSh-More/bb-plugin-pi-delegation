@@ -28,5 +28,7 @@
     "app": "./dist/app.js",
     "host": "./dist/host.js"
   },
-  "dependencies": {}
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
 }
